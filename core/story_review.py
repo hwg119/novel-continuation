@@ -40,16 +40,79 @@ def build_story_prompt(sources):
             "【分类证据目录】\n" + json.dumps(sources, ensure_ascii=False))
 
 
-def active_scene_continuity_check(llm, sources, parse, audit=None, progress=None):
+def historical_scene_sources(project_dir, chapter_number, candidate):
+    """Read saved prose for named entities even when summaries omit them."""
+    from collections import defaultdict
+    from pathlib import Path
+
+    from core.auto_wiki import _entity_aliases
+    from core.project_manager import list_chapter_files
+
+    _, aliases = _entity_aliases(project_dir)
+    patterns = {}
+    for name, variants in aliases.items():
+        short = re.split(r"[·・]", name, maxsplit=1)[0]
+        variants = {value.casefold() for value in variants | {short} if len(value) >= 2}
+        if not variants:
+            continue
+        pattern = re.compile("|".join(
+            rf"(?<![a-z]){re.escape(value)}(?![a-z])" if value.isascii() else re.escape(value)
+            for value in sorted(variants, key=lambda value: (-len(value), value))), re.IGNORECASE)
+        if pattern.search(candidate):
+            patterns[name] = pattern
+    if not patterns:
+        return []
+    matches = defaultdict(list)
+    for number, _, filename in list_chapter_files(project_dir):
+        if number >= chapter_number:
+            break
+        try:
+            text = Path(filename).read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        for name, pattern in patterns.items():
+            hits = list(pattern.finditer(text))
+            if hits:
+                matches[name].append((number, text, hits))
+
+    excerpts = {}
+    for name in sorted(matches, key=lambda name: (len(matches[name]), name))[:12]:
+        chapters = matches[name]
+        for number, text, hits in [chapters[0], *chapters[-10:]]:
+            selected_hits = hits if len(hits) <= 6 else [*hits[:2], *hits[-4:]]
+            for hit in selected_hits:
+                start = max(0, hit.start() - 85)
+                end = min(len(text), hit.end() + 110)
+                excerpts.setdefault((number, start, end), set()).add(name)
+    texts = {number: text for chapters in matches.values() for number, text, _ in chapters}
+    merged = []
+    for (number, start, end), names in sorted(excerpts.items()):
+        if merged and merged[-1][0] == number and start <= merged[-1][2]:
+            _, previous_start, previous_end, previous_names = merged[-1]
+            merged[-1] = (number, previous_start, max(end, previous_end), previous_names | names)
+        else:
+            merged.append((number, start, end, names))
+    return [
+        {"id": f"H{index:02}", "kind": "historical_body", "chapter": number,
+         "label": f"第 {number} 章原文｜{'、'.join(sorted(names))}",
+         "scope": "provided_excerpt", "source_state": "saved_body_excerpt",
+         "offset": start, "text": texts[number][start:end]}
+        for index, (number, start, end, names) in enumerate(merged, 1)
+    ]
+
+
+def active_scene_continuity_check(llm, sources, parse, audit=None, progress=None,
+                                  *, full_candidate=False):
     """Small preflight for scene premises that broad editorial reading can miss."""
     body = next((row.get("text", "") for row in sources if row.get("id") == "T01"), "")
     historical = [row for row in sources if row.get("id") != "T01" and row.get("kind") in {"summary", "body"}]
-    if not body or not historical:
+    entity_history = [row for row in sources if row.get("kind") == "historical_body"]
+    if not body or not (historical or entity_history):
         return []
     # This check deliberately sees much less than the broad editor. Reasoning
     # models otherwise spend their response budget re-auditing the whole plot
     # and never reach the small JSON result this preflight needs.
-    current_window = body if len(body) <= 2600 else body[:1250] + "\n……【中段省略】……\n" + body[-1250:]
+    current_window = body if full_candidate or len(body) <= 2600 else body[:1250] + "\n……【中段省略】……\n" + body[-1250:]
     summaries = [row for row in historical if row.get("kind") == "summary"][-2:]
     prior_bodies = [row for row in historical if row.get("kind") == "body"][-1:]
     selected = summaries + prior_bodies
@@ -64,6 +127,8 @@ def active_scene_continuity_check(llm, sources, parse, audit=None, progress=None
             "id": row.get("id"), "chapter": row.get("chapter"),
             "kind": row.get("kind"), "text": text,
         })
+    compact_sources.extend({key: row[key] for key in ("id", "chapter", "kind", "text")}
+                           for row in entity_history)
     relationship_source = next((row for row in sources if row.get("id") == "G01"), None)
     if relationship_source:
         try:
@@ -80,7 +145,8 @@ def active_scene_continuity_check(llm, sources, parse, audit=None, progress=None
             compact_sources.append({"id": "G01", "kind": "relationship_state",
                                     "text": json.dumps(confirmed[:16], ensure_ascii=False)})
     prompt = """你是长篇小说的场景前提核对员，不做全面审校，也不修改正文。
-只检查本章首尾实际登场人物的既有身份和处境是否能接上最近历史与已确认的人物关系。抓住会改变读者对人物认知的明显断裂，不逐项核对资料。人物可以自然变化。
+检查各幕成立所需的人物身份、就读或任职状态、地点、时间、已知信息及关键物件归属。关注明确矛盾或必要过渡，人物可以自然变化。若旧章写人物分别生活，本章却把共同就读、居住或到场当作既有日常，检查是否已提供必要交代。明确有缘由的临时到访是允许的。
+对关键人物的到场，核对上次确认地点、本场是否本人在场，以及中间交代的移动原因与安排。来信、回忆、转述不算本人到场。只写“返家”不足以交代受到离校等现实限制的移动；普通转场不必说明每一步。此类问题填 dimension 为 presence。
 
 区分两类结论：
 1. conflict：前后状态无法同时成立。
@@ -88,14 +154,14 @@ def active_scene_continuity_check(llm, sources, parse, audit=None, progress=None
 
 只报告会影响场景成立或人物身份的明显问题。没有提及某事不等于它不存在；资料只证明局部关系时，不要推断完整家谱。结论中的地点和身份称呼只能沿用引文的表述，不得将泛称自行具体化。不使用作品常识。最多返回2项；没有则为空。
 
-输出 JSON：{"issues":[{"kind":"conflict或continuity_gap","severity":"high或medium","scope":"位置","problem":"冲突或缺失的必要过渡","impact":"对场景理解的影响","suggestion":"最小修改目标","citations":[{"source_id":"T01或C编号","quote":"连续准确原句"}],"evidence_state":"confirmed"}]}
+输出 JSON：{"issues":[{"kind":"conflict或continuity_gap","dimension":"presence或other","severity":"high或medium","scope":"位置","problem":"冲突或缺失的必要过渡","impact":"对场景理解的影响","suggestion":"最小修改目标","citations":[{"source_id":"T01、C编号或H编号","quote":"连续准确原句"}],"evidence_state":"confirmed"}]}
 跨章问题至少引用一段当前章和一段历史或已确认关系；同章冲突至少引用当前章两段互不兼容的原句。只复制输入中的原句。建议只涉及澄清已有情节或人物，不得要求新增支线。
 
-【最近历史】
-""" + json.dumps(compact_sources, ensure_ascii=False) + "\n【本章首尾窗口】\n" + current_window
+【先前章节证据】
+""" + json.dumps(compact_sources, ensure_ascii=False) + "\n【待检查内容 T01】\n" + current_window
     from core.model_response import complete_review
     if progress:
-        progress("正在核对本章首尾场景与活跃人物的近期状态")
+        progress("正在核对场景前提与人物的历史状态")
     if audit:
         audit.write("active_continuity_request", prompt=prompt)
     raw = complete_review(llm, prompt, audit=audit, progress=progress,
@@ -105,7 +171,43 @@ def active_scene_continuity_check(llm, sources, parse, audit=None, progress=None
         audit.write("active_continuity_response", raw_response=raw)
     data = parse(raw)
     issues = data.get("issues", []) if isinstance(data, dict) else []
+    if full_candidate and (not isinstance(data, dict) or not isinstance(data.get("issues"), list)):
+        raise ValueError("连续性检查未返回有效的问题列表")
     return issues[:2] if isinstance(issues, list) else []
+
+
+def review_generation_continuity(project_dir, chapter_number, candidate, llm, progress=None):
+    from pathlib import Path
+
+    from core.consistency import verify_audit_issue
+    from core.continuation import _first_json_object
+    from core.project_manager import list_chapter_files
+
+    prior = [(number, filename) for number, _, filename in list_chapter_files(project_dir)
+             if number < chapter_number]
+    sources = historical_scene_sources(project_dir, chapter_number, candidate)
+    if prior:
+        number, filename = prior[-1]
+        body = Path(filename).read_text(encoding="utf-8")
+        excerpts = [body] if len(body) <= 6000 else [body[:2800], body[-3200:]]
+        sources.extend({"id": f"C{index:02}", "kind": "historical_body", "chapter": number,
+                        "text": passage} for index, passage in enumerate(excerpts, 1))
+    current = {"id": "T01", "kind": "current_body", "chapter": chapter_number, "text": candidate}
+    by_id = {row["id"]: row for row in [*sources, current]}
+    issues = active_scene_continuity_check(
+        llm, [*sources, current], _first_json_object, progress=progress, full_candidate=True)
+    verified = []
+    for issue in issues:
+        result = verify_audit_issue(issue, [*sources, current])
+        if result.get("kind") not in {"conflict", "continuity_gap"} or not result["evidence_verified"]:
+            # 模型提出但无法回指正文/历史原文的问题，只能作为不可确认
+            # 的怀疑处理，不能因此丢弃整章候选。真正可定位且通过证据
+            # 核验的冲突仍会进入 verified 并阻止保存。
+            continue
+        for citation in result["citations"]:
+            citation["chapter"] = by_id[citation["source_id"]]["chapter"]
+        verified.append(result)
+    return sources, verified
 
 
 def review_relationship_claims(llm, sources, parse, audit=None, progress=None):
@@ -328,6 +430,8 @@ def check_story(chapter_text, settings, retrieved_context, llm_config, previous_
     from core.planning_research import research_review
     sources = story_sources(previous_context, wiki_history, chapter_number, previous_chapter_number)
     if project_dir:
+        if chapter_number is not None:
+            sources.extend(historical_scene_sources(project_dir, chapter_number, chapter_text))
         from core.story_state import review_relationship_context
         relation_rows = review_relationship_context(project_dir, chapter_number, chapter_text, limit=32)
         if relation_rows:

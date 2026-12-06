@@ -103,8 +103,9 @@ def register_chat(app, workspace, project_path, llm_config, tools, jobs, write_r
 
     def result_data(action, data, job):
         result = job.get('result') or {}
+        display_text = result.get('text') or (job['message'] + (' · 修订基准：' + data['plan_baseline']['label'] if data.get('plan_baseline') else ''))
         return {'action_id':action,'job_id':job['id'],'status':job['status'],
-            'text':job['message'] + (' · 修订基准：' + data['plan_baseline']['label'] if data.get('plan_baseline') else ''),'chapter':data['chapter'],
+            'text':display_text,'chapter':data['chapter'],
             'stage':job.get('stage'),
             'plan_baseline':data.get('plan_baseline'),
             'work_object':data.get('work_object'),
@@ -113,7 +114,7 @@ def register_chat(app, workspace, project_path, llm_config, tools, jobs, write_r
                     'blueprint':'blueprint'}[data['tool']],
             'tool':data['tool'],'model':data.get('model'),'can_resume':job.get('can_resume',False),
             'elapsed_seconds':job.get('elapsed_seconds'), 'result':{k:result[k] for k in
-                ('chapter_title','beats','chapter_strategy','progress_review','planning_review','report','revision_requirements','candidate',
+                ('chapter_title','text','chapter_text','chapter_synopsis','chapter_brief','beats','chapter_strategy','progress_review','planning_review','report','revision_requirements','candidate',
                  'story_summary','story_enhancements','issues') if k in result}}
 
     def session(project_id, ident):
@@ -220,8 +221,31 @@ def register_chat(app, workspace, project_path, llm_config, tools, jobs, write_r
                 executed_turns = {json.loads(action['data']).get('turn_id') for action in store.actions(ident)}
                 context['recent_user_requests'] = [{**event['data'], 'already_proposed':event['data'].get('turn_id') in executed_turns}
                     for event in events if event['kind'] == 'user'][-12:]
+                # 短确认词（“可以”“按这个改”“继续”）通常是在回应上一条
+                # 失败任务的处理建议。把待处理任务单独放入上下文，避免模型
+                # 只看自然语言历史后把“继续正文”误判成“修改规划”。
+                pending = []
+                for row in store.actions(ident)[-8:]:
+                    try:
+                        action_data = json.loads(row['data'])
+                    except (TypeError, ValueError):
+                        continue
+                    if action_data.get('chapter') != chapter or action_data.get('tool') not in {'generate', 'revise', 'plan', 'plan_revision'}:
+                        continue
+                    job = jobs.get(path, row.get('job')) if row.get('job') else None
+                    if job and job.get('status') in {'failed', 'interrupted', 'cancelled'}:
+                        pending.append({'action_id': row.get('id'), 'tool': action_data.get('tool'),
+                                        'chapter': action_data.get('chapter'),
+                                        'requirements': action_data.get('requirements', '')[:2000],
+                                        'failure': str(job.get('error') or job.get('message') or '')[:2000]})
+                context['pending_failed_actions'] = pending[-3:]
+                if pending and payload.text.strip() in {'可以', '好', '好的', '继续', '按这个改', '照这个改', '就这样改'}:
+                    context['pending_action_guidance'] = (
+                        '用户这次是对上一条失败任务的处理建议作确认。优先沿用 pending_failed_actions 中最新任务的工具类型：'
+                        '若最新工具是 generate，继续执行章节续写或重新执行正文生成；若是 revise，继续正文修订；'
+                        '只有用户明确提到规划、分幕、梗概或提纲时，才路由到 plan/plan_revision。不要把短确认词自行解释成改规划。')
                 store.emit(ident, 'progress', {'turn_id':turn,
-                    'text':'已区分正文、分幕与讨论建议的资料状态',
+                    'text':'已区分正文、章节规划与讨论建议的资料状态',
                     'details':{'previous_chapter':previous_context, 'history_is_not_canon':True}})
                 if chapter:
                     source = Path(chapter_path(path, chapter))
@@ -280,7 +304,7 @@ def register_chat(app, workspace, project_path, llm_config, tools, jobs, write_r
                         'plan_before': plan_hash(path, number),
                         'work_focus_before':store.work_focus(ident,number).get('plan' if tool=='plan' else 'audit',{}),
                         'model': config.get('model_name'),
-                        'message': ('按你的原始要求重新构建回目和分幕，生成候选后由你保存。'
+                        'message': ('按你的原始要求重新构建回目和连续章节梗概，生成候选后由你保存。'
                                     if tool == 'plan' else '按你的要求修订；基准：' + baseline_data['plan_baseline']['label']
                                     if tool == 'plan_revision' else '按你的要求修订正文；基准：' + baseline_data['work_object']['title']
                                     if tool == 'revise' else '将保留旧正文快照，并从前章与当前规划重新创作本章，不使用旧正文作为底稿。'
@@ -347,15 +371,23 @@ def register_chat(app, workspace, project_path, llm_config, tools, jobs, write_r
             raise HTTPException(400, '该操作不是分幕生成')
         data = item['data']
         job = jobs.get(path, item['job']) if item['job'] else None
-        if not job or job['status'] != 'completed' or not (job.get('result') or {}).get('beats'):
-            raise HTTPException(400, '分幕尚未生成完成')
+        if not job or job['status'] != 'completed':
+            raise HTTPException(400, '规划尚未生成完成')
+        result = job.get('result') or {}
+        if not result.get('beats') and not result.get('chapter_synopsis'):
+            raise HTTPException(400, '连续章节梗概尚未生成完成')
         if data['plan_before'] != plan_hash(path, data['chapter']):
             raise HTTPException(409, '当前分幕已变化，不能覆盖；请打开续写与分幕核对')
         settings = load_project_settings(path)
         from core.plan_inputs import saved_plan_input
         plan = saved_plan_input(settings_for_chapter(settings,data['chapter']), data)
-        plan.update({k:job['result'].get(k) for k in
-                     ('chapter_title','beats','chapter_strategy','progress_review','planning_review')})
+        plan.update({k:result.get(k) for k in
+                     ('chapter_title','chapter_synopsis','chapter_brief','beats','chapter_strategy','progress_review','planning_review')})
+        if result.get('chapter_synopsis'):
+            plan['chapter_brief'] = result['chapter_synopsis']
+            plan['beats'] = []
+        from web.features import approved_plan_review
+        plan["continuity_review"] = approved_plan_review(path, data["chapter"], plan, job["result"])
         settings.setdefault('chapter_plans',{})[str(data['chapter'])] = plan
         if int(settings.get('chapter_number') or 0) == data['chapter']: settings.update(plan)
         if not save_project_settings(path,settings): raise HTTPException(500,'规划保存失败')

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, defineComponent, h, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { api, writeOptions, type Job } from './api'
+import { api, writeOptions, type GenerationRequest, type Job } from './api'
 import ProjectsPanel from './ProjectsPanel.vue'
 import SettingsPanel from './SettingsPanel.vue'
 import QualityPanel from './QualityPanel.vue'
@@ -41,7 +41,6 @@ type ChapterIllustration = { exists: boolean; svg: string; png?: string }
 type ChapterSearchResult = { chapter: number; segment: number; text: string; relevance: number;
   semantic_score: number | null; matched_terms: string[]; constraint_mode: string }
 type Tab = 'chat' | 'home' | 'write' | 'revision' | 'settings' | 'blueprint' | 'analysis' | 'projects' | 'quality' | 'wiki' | 'relationships' | 'runs' | 'config' | 'developer'
-type GenerationRequest = { number: number; title: string; beatsLimit: number | null }
 type PendingGeneration = { request: GenerationRequest; overwrite: boolean; modelName: string }
 type NavItem = { id: Tab; label: string; icon: string }
 type BookBookmark = { paragraph: number; savedAt: string }
@@ -53,7 +52,7 @@ const navGroups: { label: string; items: NavItem[] }[] = [
   { label: '创作', items: [
     { id: 'write', label: '小说正文', icon: 'M4 5.5c2.7-.8 5.3-.4 8 1.2v13c-2.7-1.6-5.3-2-8-1.2zM20 5.5c-2.7-.8-5.3-.4-8 1.2v13c2.7-1.6 5.3-2 8-1.2z' },
     { id: 'blueprint', label: '故事蓝图', icon: 'M4 5h16v14H4zM8 5v14M8 10h12M13 10v9' },
-    { id: 'settings', label: '续写与分幕', icon: 'm5 19 3.7-1 9.9-9.9-2.7-2.7L6 15.3 5 19ZM14.5 6.8l2.7 2.7' },
+    { id: 'settings', label: '续写规划', icon: 'm5 19 3.7-1 9.9-9.9-2.7-2.7L6 15.3 5 19ZM14.5 6.8l2.7 2.7' },
     { id: 'quality', label: '审校与修订', icon: 'M5 4h10l4 4v12H5zM15 4v4h4M8 12h8M8 16h5' },
   ] },
   { label: '知识', items: [
@@ -389,6 +388,38 @@ async function save() {
   catch (cause) { error.value = String(cause) }
   finally { busy.value = false }
 }
+async function deleteLastChapter() {
+  const project = projectId.value
+  const number = chapterNumber.value
+  const version = revision.value
+  if (number === null || number !== chapters.value.at(-1)?.number || busy.value) return
+  if (!await askConfirm({
+    title: `删除第 ${number} 章？`,
+    message: dirty.value ? '删除后，本章将从目录移除，未保存的修改也会丢失。已保存的正文会保留备份。'
+      : '本章将从目录移除，已保存的正文会保留备份。',
+    symbol: '删', confirmLabel: '删除最后一章',
+  })) return
+  if (project !== projectId.value || number !== chapterNumber.value || version !== revision.value || busy.value) return
+  busy.value = true
+  error.value = ''; message.value = ''
+  try {
+    await api(`/api/projects/${project}/chapters/${number}`, writeOptions('DELETE', { revision: version }))
+    if (project !== projectId.value) return
+    const selectedDeletedChapter = chapterNumber.value === number
+    if (selectedDeletedChapter) {
+      chapterNumber.value = null
+      text.value = baseline.value = revision.value = ''
+      chapterSummary.value = null
+      chapterIllustration.value = ''
+      illustrationLoading.value = false
+    }
+    clearChapterSearch()
+    await loadChapters(selectedDeletedChapter)
+    void loadWikiPending(project)
+    message.value = `已删除第 ${number} 章。`
+  } catch (cause) { error.value = String(cause) }
+  finally { busy.value = false }
+}
 function taskStarted(id: string) { focusJob.value = id; message.value = `任务 ${id} 已开始，可在运行记录查看。` }
 async function generate(request?: GenerationRequest) {
   if (generating.value) return
@@ -408,13 +439,21 @@ async function startGeneration(request: GenerationRequest, overwrite: boolean, s
   generating.value = true
   try { const result = await api<{ id: string }>(`/api/projects/${projectId.value}/generate`,
     writeOptions('POST', { number: request.number, model_name: selectedModel,
-      title: request.title, beats_limit: request.beatsLimit, overwrite }))
+      title: request.title, beats_limit: request.beatsLimit, use_beats: request.useBeats, overwrite }))
     taskStarted(result.id)
     const number = request.number; const project = projectId.value
     const poll = async () => { try { const job = await api<Job>(`/api/projects/${project}/jobs/${result.id}`)
       if (job.status === 'running') { setTimeout(poll, 2500); return }
       generating.value = false
-      if (job.status === 'completed' && projectId.value === project) { await loadChapters(); await chooseChapter(number); void loadWikiPending(project) }
+      if (job.status === 'completed' && projectId.value === project) {
+        await loadChapters()
+        await chooseChapter(number)
+        void loadWikiPending(project)
+        const warnings = job.result?.continuity_warnings
+        if (Array.isArray(warnings) && warnings.length) {
+          message.value = `已保存第 ${number} 章，有 ${warnings.length} 条连续性提醒，可在运行记录查看。`
+        }
+      }
       else if (job.status !== 'completed') error.value = job.message }
       catch (cause) { generating.value = false; error.value = String(cause) }
     }; void poll()
@@ -611,19 +650,21 @@ onUnmounted(() => { window.removeEventListener('keydown', onKeydown)
       <template v-if="readingMode === 'original'"><article v-if="bookMode" ref="bookReader" class="book-reader" :style="{ fontSize: `${bookFontSize}px` }" aria-label="章节正文"><p v-for="(paragraph, index) in bookParagraphs" :key="index" :data-book-paragraph="index" :class="{ bookmarked: currentBookmark?.paragraph === index }">{{ paragraph }}</p></article><div v-else class="manuscript"><div class="manuscript-rule" aria-hidden="true"></div><textarea ref="manuscriptEditor" v-model="text" spellcheck="false" aria-label="章节全文"></textarea></div>
       <div v-if="!bookMode" class="editor-actions"><button class="subtle" :disabled="dirty" @click="exportWord">导出 Word</button>
         <button class="subtle" @click="activeTab = 'revision'">查看修订稿／高亮对照</button>
-        <button class="subtle" @click="activeTab = 'quality'">整章修订／审校</button></div>
+        <button class="subtle" @click="activeTab = 'quality'">整章修订／审校</button>
+        <button v-if="chapterNumber === chapters.at(-1)?.number" type="button" class="danger subtle"
+          :disabled="busy || generating" @click="deleteLastChapter">删除最后一章</button></div>
       <section v-if="!bookMode" class="chapter-summary-card" :class="{ invalid: chapterSummary && !chapterSummary.valid }">
         <div class="chapter-summary-head"><div><span class="eyebrow">章节摘要 · 第 {{ chapterNumber }} 章</span><h2>下一章规划的承接依据</h2></div>
           <span class="summary-state" :class="{ valid: chapterSummary?.valid, invalid: chapterSummary && !chapterSummary.valid }">{{ chapterSummary?.valid ? '可用' : chapterSummary?.exists ? '需重新生成' : '尚未生成' }}</span></div>
         <p v-if="chapterSummary?.text" class="chapter-summary-text">{{ chapterSummary.text }}</p>
-        <p v-else class="chapter-summary-empty">当前章节还没有摘要。生成下一章分幕前建议先生成。</p>
+        <p v-else class="chapter-summary-empty">当前章节还没有摘要。</p>
         <ul v-if="chapterSummary?.issues?.length" class="summary-issues"><li v-for="issue in chapterSummary.issues" :key="issue">{{ issue }}</li></ul>
-        <div class="chapter-summary-actions"><small>生成第 {{ (chapterNumber || 0) + 1 }} 章分幕时会优先使用这里的内容。</small><button type="button" :disabled="summaryBusy || dirty || !modelName" @click="regenerateSummary"><span v-if="summaryBusy" class="button-spinner" aria-hidden="true"></span>{{ summaryBusy ? '生成中…' : chapterSummary?.exists ? '重新生成摘要' : '生成摘要' }}</button></div>
+        <div class="chapter-summary-actions"><small>规划第 {{ (chapterNumber || 0) + 1 }} 章时可以参考本章摘要。</small><button type="button" :disabled="summaryBusy || dirty || !modelName" @click="regenerateSummary"><span v-if="summaryBusy" class="button-spinner" aria-hidden="true"></span>{{ summaryBusy ? '生成中…' : chapterSummary?.exists ? '重新生成摘要' : '生成摘要' }}</button></div>
       </section></template>
       <LearningReader v-else :project-id="projectId" :chapter-number="chapterNumber" :model-name="modelName" :dirty="dirty" :source-revision="revision" @task="taskStarted" />
     </template><div v-else class="welcome"><span>写作从这里继续</span><h1>选一章，接着写。</h1><p>可以导入母本，也可以先在续写设定中规划新章。</p></div>
     </div></div></template>
-  <RevisionPanel v-else-if="activeTab === 'revision' && chapterNumber !== null" :project-id="projectId" :chapter-number="chapterNumber" :current-text="text" @back="activeTab = 'write'" />
+  <RevisionPanel v-else-if="activeTab === 'revision' && chapterNumber !== null" :project-id="projectId" :chapter-number="chapterNumber" :current-text="text" :saved-text="baseline" @back="activeTab = 'write'" />
   <SettingsPanel v-else-if="activeTab === 'settings'" :project-id="projectId" :model-name="modelName" :current-chapter="settingsChapter || chapterNumber" :generating="generating" @task="taskStarted" @chapter="settingsChapter = $event" @generate="generate" />
   <BlueprintPanel v-else-if="activeTab === 'blueprint'" :project-id="projectId" :model-name="modelName" @task="taskStarted" />
   <NarrativeAnalysisPanel v-else-if="activeTab === 'analysis'" :project-id="projectId" :model-name="modelName" :chapters="chapters.map(item => item.number)" @task="taskStarted" />

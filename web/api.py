@@ -23,9 +23,12 @@ from web.jobs import JobStore, JobConflictError
 logger = logging.getLogger(__name__)
 
 
-class ChapterSave(BaseModel):
-    text: str
+class ChapterRevision(BaseModel):
     revision: str
+
+
+class ChapterSave(ChapterRevision):
+    text: str
 
 
 def _revision(text: str) -> str:
@@ -67,6 +70,8 @@ def create_app(workspace_root: str, frontend_dist: str | None = None,
 
         def work(update):
             from core.knowledge import replace_chapter_vector
+            if not path.is_file() or path.read_text(encoding="utf-8") != chapter_text:
+                return {"chapter": number, "skipped": True}
             update(f"正在更新第 {number} 章向量", {"chapter": number})
             segments = replace_chapter_vector(
                 embedding.get("api_key", ""), embedding.get("base_url", ""),
@@ -126,13 +131,21 @@ def create_app(workspace_root: str, frontend_dist: str | None = None,
         return result
 
     @app.get("/api/projects/{project_id}/chapters/{number}/plan-status")
-    def plan_status(project_id: str, number: int):
+    def plan_status(project_id: str, number: int, use_beats: bool | None = None):
+        from core.plan_continuity import plan_continuity_status
         if number < 1:
             raise HTTPException(400, "章号必须大于零")
         project = project_path(project_id)
-        settings = settings_for_chapter(load_project_settings(project), number)
+        project_settings = load_project_settings(project)
+        settings = settings_for_chapter(project_settings, number)
         beats = settings.get("beats") or []
+        has_outline = bool(str(settings.get("chapter_brief") or "").strip())
+        mode = not has_outline if use_beats is None else use_beats
+        plan = (project_settings.get("chapter_plans") or {}).get(str(number)) or {}
+        continuity = (plan_continuity_status(project, number, plan, mode)
+                      if (beats if mode else has_outline) else "")
         return {"number": number, "chapter_exists": Path(chapter_path(project, number)).is_file(),
+                "has_outline": has_outline, "continuity_status": continuity,
                 "has_beats": bool(beats), "beats_count": len(beats),
                 "title": settings.get("chapter_title") or ""}
 
@@ -147,6 +160,7 @@ def create_app(workspace_root: str, frontend_dist: str | None = None,
             if result.get("chapter_number") != number or not result.get("candidate"):
                 continue
             records.append({"id": job["id"], "created_at": job.get("created_at"),
+                            "version_epoch": job.get("finished_epoch") or job.get("started_epoch"),
                             "kind": "ai_draft",
                             "candidate": result["candidate"], "source": result.get("source") or "",
                             "issues": result.get("issues") or [],
@@ -156,11 +170,13 @@ def create_app(workspace_root: str, frontend_dist: str | None = None,
         for path in (Path(project) / "runs" / "revisions").glob(f"chapter_{number}_*_before.json"):
             try:
                 snapshot = load_revision_snapshot(str(path))
+                modified = path.stat().st_mtime
             except (OSError, ValueError):
                 continue
             records.append({"id": path.stem, "kind": "previous_version",
+                            "version_epoch": modified,
                             "created_at": time.strftime("%Y-%m-%d %H:%M:%S",
-                                                        time.localtime(path.stat().st_mtime)),
+                                                        time.localtime(modified)),
                             "candidate": snapshot["text"], "source": "", "issues": []})
         records.sort(key=lambda item: (item["created_at"] or "", item["id"]), reverse=True)
         return records
@@ -195,15 +211,47 @@ def create_app(workspace_root: str, frontend_dist: str | None = None,
         text = path.read_text(encoding="utf-8")
         return {"number": number, "text": text, "revision": _revision(text)}
 
+    @app.delete("/api/projects/{project_id}/chapters/{number}")
+    def delete_last_chapter(project_id: str, number: int, payload: ChapterRevision,
+                            local_header: str | None = Header(default=None, alias="X-Novel-Workbench")):
+        if local_header != "1":
+            raise HTTPException(403, "缺少本机工作台请求标识")
+        project = project_path(project_id)
+        with save_lock, jobs.idle_project(project):
+            _, path = existing_chapter(project_id, number)
+            if list_chapter_files(project)[-1][0] != number:
+                raise HTTPException(409, "只能删除当前最后一章")
+            text = path.read_text(encoding="utf-8")
+            if payload.revision != _revision(text):
+                raise HTTPException(409, "章节已被其他窗口修改，请重新载入")
+
+            from core.chapter_illustration import illustration_path
+            from core.chapter_revision import archive_outdated_summary
+            from core.story_state import invalidate_story_state
+            from core.story_blueprint import invalidate_story_blueprint
+
+            snapshot = Path(save_revision_snapshot(project, number, text))
+            archive_outdated_summary(project, number)
+            invalidate_story_state(project, number)
+            invalidate_story_blueprint(project, number)
+            if vector_store_initialized(project):
+                from core.vectorstore import delete_chapter_segments
+                delete_chapter_segments(None, number, project, strict=True)
+            illustration = illustration_path(project, number)
+            if illustration.is_file():
+                illustration.replace(snapshot.with_suffix(".svg"))
+            path.unlink()
+        return {"number": number, "deleted": True}
+
     @app.put("/api/projects/{project_id}/chapters/{number}")
     def save_chapter(project_id: str, number: int, payload: ChapterSave,
                      local_header: str | None = Header(default=None, alias="X-Novel-Workbench")):
         if local_header != "1":
             raise HTTPException(403, "缺少本机工作台请求标识")
-        project, path = existing_chapter(project_id, number)
         if not payload.text.strip():
             raise HTTPException(400, "章节正文不能为空")
         with save_lock:
+            project, path = existing_chapter(project_id, number)
             old_text = path.read_text(encoding="utf-8")
             if payload.revision != _revision(old_text):
                 raise HTTPException(409, "章节已被其他窗口修改，请重新载入")

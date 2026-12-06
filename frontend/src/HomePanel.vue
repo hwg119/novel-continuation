@@ -1,17 +1,17 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { api, type Job } from './api'
+import { api, type GenerationRequest, type Job } from './api'
 
 type Chapter = { number: number; title: string; generated_at: string | null; modified_at: string }
-type PlanStatus = { number: number; has_beats: boolean; beats_count: number; title: string }
+type PlanStatus = { number: number; has_outline: boolean; has_beats: boolean; title: string; continuity_status: string }
 const props = defineProps<{ projectId: string; projectName: string; chapters: Chapter[];
   modelName: string; wikiPendingCount: number; generating: boolean }>()
-const emit = defineEmits<{ generate: [request: { number: number; title: string; beatsLimit: number | null }];
+const emit = defineEmits<{ generate: [request: GenerationRequest];
   settings: [number: number]; chapter: [number: number]; navigate: [page: 'projects' | 'wiki' | 'runs' | 'config'] }>()
 const number = ref(1)
 const title = ref('')
-const beatsLimit = ref<number | null>(null)
 const plan = ref<PlanStatus | null>(null)
+const canGenerate = computed(() => plan.value?.has_outline || plan.value?.has_beats)
 const checking = ref(false)
 const error = ref('')
 const vectorSegments = ref<number | null>(null)
@@ -20,7 +20,7 @@ const recent = computed(() => [...props.chapters].sort((a, b) => b.number - a.nu
 const latest = computed(() => recent.value[0])
 const recentJobs = computed(() => jobs.value.slice(0, 3))
 const todoCount = computed(() => Number(!props.chapters.length) + Number(!props.modelName) +
-  Number(!!props.chapters.length && !plan.value?.has_beats && !checking.value) +
+  Number(!!props.chapters.length && !canGenerate.value && !checking.value) +
   Number(!!props.chapters.length && vectorSegments.value === 0) + Number(props.wikiPendingCount > 0))
 const jobNames: Record<string, string> = { generate: '章节续写', revise: '整章修订',
   consistency: '故事审校', vectors: '向量库构建', chapter_vector: '章节向量更新', corpus: '导入母本',
@@ -71,18 +71,19 @@ watch(() => [props.projectId, number.value] as const, async ([project, selected]
     <div><span>Wiki 待更新</span><strong>{{ wikiPendingCount }}</strong><small>新增或改动章节</small></div></div>
   <p v-if="error" class="notice error" role="alert">{{ error }}</p>
   <div class="home-work-grid"><section class="panel home-compose"><div><span class="eyebrow">继续创作</span><h2>第 {{ number }} 章</h2>
-    <p v-if="plan?.has_beats">已准备 {{ plan.beats_count }} 幕{{ plan.title ? ` · ${plan.title}` : '' }}</p>
-    <p v-else-if="checking">正在检查分幕计划…</p><p v-else>尚无该章分幕大纲，先到续写设定中规划。</p></div>
+    <p v-if="plan?.has_outline">整章提纲已就绪{{ plan.title ? ` · ${plan.title}` : '' }}</p>
+    <p v-else-if="plan?.has_beats">已有分幕，可沿用续写。</p>
+    <p v-else-if="checking">正在检查章节规划…</p><p v-else>先填写或生成一段整章提纲。</p></div>
+    <p v-if="plan?.continuity_status === 'stale'" class="notice">承接正文已变化，续写前会重新检查规划。</p>
     <div class="home-compose-controls"><label>章号<input v-model.number="number" type="number" min="1"></label>
-      <label>回目（可选）<input v-model="title" :placeholder="plan?.title || '使用计划中的回目'"></label>
-      <label>生成幕数（留空为全部）<input v-model.number="beatsLimit" type="number" min="1"></label></div>
-    <div class="home-actions"><button class="subtle" @click="emit('settings', number)">设置本章分幕</button>
-      <button :disabled="generating || !projectId || !modelName || checking || !plan?.has_beats"
-        @click="emit('generate', { number, title, beatsLimit })"><span v-if="generating" class="button-spinner" aria-hidden="true"></span>{{ generating ? '续写中…' : '开始续写' }}</button></div></section>
+      <label>回目（可选）<input v-model="title" :placeholder="plan?.title || '使用计划中的回目'"></label></div>
+    <div class="home-actions"><button class="subtle" @click="emit('settings', number)">编辑本章提纲</button>
+      <button :disabled="generating || !projectId || !modelName || checking || !canGenerate"
+        @click="emit('generate', { number, title, beatsLimit: null, useBeats: !plan?.has_outline })"><span v-if="generating" class="button-spinner" aria-hidden="true"></span>{{ generating ? '续写中…' : '开始续写' }}</button></div></section>
     <section class="panel home-todo"><div class="home-section-head"><div><span class="eyebrow">接下来</span><h2>待办与入口</h2></div><span>{{ todoCount }} 项待处理</span></div>
       <button v-if="!chapters.length" class="home-todo-item" @click="emit('navigate', 'projects')"><span>导入小说母本</span><small>建立章节目录与正文</small><b aria-hidden="true">↗</b></button>
       <button v-if="!modelName" class="home-todo-item" @click="emit('navigate', 'config')"><span>配置大模型</span><small>续写与插图需要模型</small><b aria-hidden="true">↗</b></button>
-      <button v-if="chapters.length && !plan?.has_beats && !checking" class="home-todo-item" @click="emit('settings', number)"><span>规划第 {{ number }} 章</span><small>填写分幕后即可续写</small><b aria-hidden="true">↗</b></button>
+      <button v-if="chapters.length && !canGenerate && !checking" class="home-todo-item" @click="emit('settings', number)"><span>规划第 {{ number }} 章</span><small>填写整章提纲</small><b aria-hidden="true">↗</b></button>
       <button v-if="chapters.length && vectorSegments === 0" class="home-todo-item" @click="emit('navigate', 'projects')"><span>构建向量库</span><small>让续写能检索母本</small><b aria-hidden="true">↗</b></button>
       <button v-if="wikiPendingCount" class="home-todo-item" @click="emit('navigate', 'wiki')"><span>更新小说 Wiki</span><small>{{ wikiPendingCount }} 章等待编纂</small><b aria-hidden="true">↗</b></button>
       <p v-if="!todoCount" class="home-todo-clear">当前没有待处理事项。可以继续续写，或打开最近章节检查正文。</p>

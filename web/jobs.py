@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -50,6 +51,13 @@ class JobStore:
         self._live = {}
         self._active: set[tuple[str, str]] = set()
         self._resources: dict[tuple[str, str], set[str]] = {}
+
+    @contextmanager
+    def idle_project(self, project_dir: str):
+        with self._lock:
+            if any(path == project_dir for path, _ in self._active):
+                raise JobConflictError("请等待当前工程的后台任务结束后再删除章节。")
+            yield
 
     @staticmethod
     def _directory(project_dir: str) -> Path:

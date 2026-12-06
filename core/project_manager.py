@@ -30,6 +30,7 @@ DEFAULT_PROJECT_SETTINGS = {
     "chapter_number": 101,
     "chapter_title": "",
     "chars_per_beat": 600,
+    "chapter_target_chars": 4500,
     "beats_per_chapter": 10,
     "chapter_generation_mode": "natural_chapter",
     "temperature": 0.8,

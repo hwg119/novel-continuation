@@ -32,6 +32,8 @@ export function writeOptions(method: string, data?: unknown): RequestInit {
     ...(data === undefined ? {} : { body: JSON.stringify(data) }) }
 }
 
+export type GenerationRequest = { number: number; title: string; beatsLimit: number | null; useBeats?: boolean }
+
 export type Job = { id: string; kind: string; status: string; message: string;
   stage?: string; elapsed_seconds?: number; can_cancel?: boolean; cancel_requested?: boolean; can_resume?: boolean;
   created_at?: string;

@@ -1,25 +1,36 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { api, writeOptions, type Job } from './api'
+import { api, writeOptions, type GenerationRequest, type Job } from './api'
 import { askConfirm } from './confirmService'
 import MessageToast from './MessageToast.vue'
 
 const props = defineProps<{ projectId: string; modelName: string; currentChapter: number | null; generating: boolean }>()
 const emit = defineEmits<{ task: [id: string]; chapter: [number: number];
-  generate: [request: { number: number; title: string; beatsLimit: number | null }] }>()
+  generate: [request: GenerationRequest] }>()
 type Settings = Record<string, any>
 const settings = ref<Settings>({})
 const chapter = ref(1)
 const beatsText = ref('')
+const preferBeats = ref(false)
+const hasOutline = computed(() => Boolean(String(settings.value.chapter_brief || '').trim()))
+const useBeats = computed(() => preferBeats.value || !hasOutline.value)
+const canContinue = computed(() => useBeats.value ? parseBeats().length > 0 : hasOutline.value)
 const glossaryText = ref('')
 const mode = ref<'global' | 'chapter'>('chapter')
 const toastMessage = ref('')
 const error = ref('')
 const running = ref(false)
-const activeTask = ref<'plan' | 'plan-revise' | 'book-rules' | ''>('')
+const activeTask = ref<'outline' | 'plan' | 'plan-revise' | 'book-rules' | ''>('')
 const planningReview = ref<Record<string, any> | null>(null)
+type ContinuityReview = { status: string; message?: string;
+  issues: { scope?: string; problem: string; suggestion: string; citations: { chapter: number; source_id: string; quote: string }[] }[] }
+const continuityReview = ref<ContinuityReview | null>(null)
+const savedContinuity = ref('')
+const checkedOutline = ref<{ id: string; brief: string; requirements: string } | null>(null)
+watch(useBeats, () => { void loadContinuityStatus() })
 const chapterStrategy = ref<Record<string, any> | null>(null)
 const progressReview = ref<Record<string, any> | null>(null)
+const contextSummary = ref<{ book_overview: string; recent_summaries: { chapter: number; text: string }[] }>({ book_overview: '', recent_summaries: [] })
 const reviewLabels: Record<string, string> = {
   initial_review_only: '已完成初审，未做后验收', passed: '重写后验收通过',
   patched_pending_review: '已局部修补，待确认', needs_review: '验收发现问题，待确认',
@@ -82,11 +93,15 @@ async function loadIllustration(number: number, project = props.projectId) {
 }
 
 function planFor(number: number) {
+  preferBeats.value = false
+  continuityReview.value = null
+  checkedOutline.value = null
   revisionIssues.value = ''
   const plan = settings.value.chapter_plans?.[String(number)] ||
     (number === Number(settings.value.chapter_number) ? settings.value : {})
   settings.value.chapter_title = plan.chapter_title || ''
   settings.value.chapter_brief = plan.chapter_brief || ''
+  settings.value.chapter_synopsis = plan.chapter_synopsis || plan.chapter_brief || ''
   settings.value.chapter_requirements = plan.chapter_requirements || ''
   planningReview.value = plan.planning_review || null
   chapterStrategy.value = plan.chapter_strategy || null
@@ -94,6 +109,26 @@ function planFor(number: number) {
   beatsText.value = (plan.beats || []).map((beat: any) =>
     `${beat.num || ''} | ${beat.name || ''} | ${beat.desc || ''}`).join('\n')
   void loadIllustration(number)
+  void loadContinuityStatus()
+  void loadContextSummary(number)
+}
+async function loadContextSummary(number: number) {
+  if (!props.projectId || number < 1) return
+  try { contextSummary.value = await api<typeof contextSummary.value>(`/api/projects/${props.projectId}/chapters/${number}/context-summary`) }
+  catch { contextSummary.value = { book_overview: '', recent_summaries: [] } }
+}
+async function loadContinuityStatus() {
+  const project = props.projectId
+  const number = chapter.value
+  const beats = useBeats.value
+  savedContinuity.value = ''
+  if (!project || number < 1) return
+  try {
+    const result = await api<{ continuity_status: string }>(
+      `/api/projects/${project}/chapters/${number}/plan-status?use_beats=${beats}`)
+    if (project === props.projectId && number === chapter.value && beats === useBeats.value)
+      savedContinuity.value = result.continuity_status
+  } catch (cause) { if (project === props.projectId && number === chapter.value) error.value = String(cause) }
 }
 async function load() {
   if (!props.projectId) return
@@ -118,7 +153,7 @@ function parseGlossary() {
   }
   settings.value.glossary = glossary; settings.value.glossary_hard_terms = hard
 }
-async function save(showToast = true): Promise<boolean> {
+async function save(showToast = true, autoPlanJob?: string): Promise<boolean> {
   if (!props.projectId) return false
     parseGlossary()
     settings.value.illustration_method = 'free'
@@ -127,33 +162,42 @@ async function save(showToast = true): Promise<boolean> {
   settings.value.chapter_plans ||= {}
   settings.value.chapter_plans[String(chapter.value)] = {
     chapter_title: settings.value.chapter_title || '', chapter_brief: settings.value.chapter_brief || '',
+    chapter_synopsis: settings.value.chapter_synopsis || settings.value.chapter_brief || '',
     chapter_requirements: settings.value.chapter_requirements || '', beats: settings.value.beats,
     chapter_strategy: chapterStrategy.value, progress_review: progressReview.value,
     planning_review: planningReview.value }
-  try { settings.value = await api(`/api/projects/${props.projectId}/settings`, writeOptions('PUT', settings.value))
+  const outline = checkedOutline.value
+  const outlineJob = outline && outline.brief === settings.value.chapter_brief &&
+    outline.requirements === String(settings.value.chapter_requirements || '') ? outline.id : undefined
+  try { settings.value = await api(`/api/projects/${props.projectId}/settings`,
+    writeOptions('PUT', { ...settings.value, auto_plan_job: autoPlanJob || outlineJob }))
+    checkedOutline.value = null
+    void loadContinuityStatus()
     if (showToast) toastMessage.value = '续写设定已保存'
     error.value = ''; return true }
   catch (cause) { error.value = String(cause); return false }
 }
 async function startContinuation() {
   if (startingContinuation.value || props.generating) return
-  const beats = parseBeats()
-  if (!beats.length) { error.value = '请先填写本章分幕大纲。'; return }
+  if (!canContinue.value) { error.value = '请先填写整章提纲或可选分幕。'; return }
   if (!props.modelName) { error.value = '请先选择大模型配置。'; return }
   startingContinuation.value = true
   try {
     if (!await save(false)) return
     toastMessage.value = `第 ${chapter.value} 章已开始续写；进度可在底部控制台查看`
-    emit('generate', { number: chapter.value, title: String(settings.value.chapter_title || ''), beatsLimit: null })
+    emit('generate', { number: chapter.value, title: String(settings.value.chapter_title || ''),
+      beatsLimit: null, useBeats: useBeats.value })
   } finally { startingContinuation.value = false }
 }
-async function start(kind: 'plan' | 'plan-revise' | 'book-rules') {
+async function start(kind: 'outline' | 'plan' | 'plan-revise' | 'book-rules') {
   if (!props.projectId) return
+  const project = props.projectId
+  const number = chapter.value
   running.value = true; activeTask.value = kind; error.value = ''
   try {
-    const route = kind === 'plan' ? 'plan' : kind === 'plan-revise' ? 'plan/revise' : 'book-rules'
-    const started = await api<{ id: string }>(`/api/projects/${props.projectId}/${route}`,
-      writeOptions('POST', { number: chapter.value, model_name: props.modelName,
+    const route = kind === 'outline' || kind === 'plan' ? 'plan' : kind === 'plan-revise' ? 'plan/revise' : 'book-rules'
+    const started = await api<{ id: string }>(`/api/projects/${project}/${route}`,
+      writeOptions('POST', { number, model_name: props.modelName, outline_only: kind === 'outline',
         requirements: kind === 'plan-revise' ? revisionIssues.value.trim() : '',
         plan_revision_scope: kind === 'plan-revise' ? revisionScope.value : 'local',
         preview: { background: settings.value.background, character_voices: settings.value.character_voices,
@@ -164,12 +208,35 @@ async function start(kind: 'plan' | 'plan-revise' | 'book-rules') {
     emit('task', started.id)
     toastMessage.value = 'AI 正在生成建议；完成后会填入当前页面'
     const poll = async () => {
-      const job = await api<Job>(`/api/projects/${props.projectId}/jobs/${started.id}`)
-      if (job.status === 'running') { setTimeout(poll, 1500); return }
+      const job = await api<Job>(`/api/projects/${project}/jobs/${started.id}`)
+      if (job.status === 'running') { setTimeout(pollSafely, 1500); return }
       running.value = false; activeTask.value = ''
+      if (props.projectId !== project || (kind !== 'book-rules' && chapter.value !== number)) return
       if (job.status !== 'completed' || !job.result) { error.value = job.message; return }
+      if (kind !== 'book-rules') {
+        continuityReview.value = (job.result.continuity_review as ContinuityReview | undefined)
+          || { status: 'incomplete', issues: [] }
+        checkedOutline.value = null
+      }
+      if (kind === 'outline') {
+        settings.value.chapter_brief = String(job.result.chapter_brief || '')
+        if (!settings.value.chapter_title) settings.value.chapter_title = String(job.result.chapter_title || '')
+        preferBeats.value = false
+        if (continuityReview.value?.status === 'passed') {
+          checkedOutline.value = { id: started.id, brief: settings.value.chapter_brief,
+            requirements: String(settings.value.chapter_requirements || '') }
+        }
+        toastMessage.value = '整章提纲已填入，可编辑后保存或直接续写'
+        return
+      }
       if (kind === 'plan' || kind === 'plan-revise') {
         settings.value.chapter_title = String(job.result.chapter_title || '')
+        if (job.result.chapter_synopsis || job.result.chapter_brief) {
+          settings.value.chapter_synopsis = String(job.result.chapter_synopsis || job.result.chapter_brief)
+          settings.value.chapter_brief = settings.value.chapter_synopsis
+          preferBeats.value = false
+          beatsText.value = ''
+        }
         planningReview.value = job.result.planning_review || null
         chapterStrategy.value = job.result.chapter_strategy || null
         progressReview.value = job.result.progress_review || null
@@ -182,7 +249,12 @@ async function start(kind: 'plan' | 'plan-revise' | 'book-rules') {
         mode.value = 'global'
       }
       if (kind === 'plan') {
-        if (!await save(false)) return
+        if (continuityReview.value?.status !== 'passed' ||
+            ['needs_review', 'incomplete'].includes(planningReview.value?.status)) {
+          toastMessage.value = '分幕候选已填入，请核对提醒；原规划保留'
+          return
+        }
+        if (!await save(false, started.id)) return
         toastMessage.value = 'AI 回目与分幕已生成并保存，可直接生成插图或开始续写'
       } else {
         toastMessage.value = kind === 'plan-revise'
@@ -192,8 +264,22 @@ async function start(kind: 'plan' | 'plan-revise' | 'book-rules') {
           : 'AI 建议已填入；检查后请保存设定'
       }
     }
-    void poll()
+    const pollSafely = () => void poll().catch(cause => {
+      error.value = String(cause)
+      running.value = false
+      activeTask.value = ''
+    })
+    pollSafely()
   } catch (cause) { error.value = String(cause); running.value = false; activeTask.value = '' }
+}
+async function draftOutline() {
+  if (running.value) return
+  if (hasOutline.value && !await askConfirm({
+    title: '重新拟定整章提纲？',
+    message: '新提纲会替换编辑框中的文字，保存后生效。',
+    confirmLabel: '重新拟定',
+  })) return
+  await start('outline')
 }
 async function generatePlan() {
   if (running.value) return
@@ -283,8 +369,8 @@ onMounted(() => { void load() })
       <label>系统提示词<textarea v-model="settings.system_prompt" rows="5"></textarea></label>
       <label>术语表（每行 中文=英文；前缀 ! 为硬约束）<textarea v-model="glossaryText" rows="7"></textarea></label>
       <label>禁用词（逗号分隔）<input :value="(settings.forbidden_words || []).join('，')" @input="settings.forbidden_words = ($event.target as HTMLInputElement).value.split(/[,，]/).map(s => s.trim()).filter(Boolean)"></label>
-      <label>章节生成方式<select v-model="settings.chapter_generation_mode"><option value="natural_chapter">自然整章（推荐）</option><option value="legacy_beats">逐幕生成（兼容模式）</option></select></label>
-      <div class="inline-fields"><label>篇幅基数<input v-model.number="settings.chars_per_beat" type="number" title="自然整章模式按规划规模估算总篇幅；兼容模式表示每幕字数"></label><label>默认温度<input v-model.number="settings.temperature" type="number" step="0.1"></label></div>
+      <label>采用分幕时的生成方式<select v-model="settings.chapter_generation_mode"><option value="natural_chapter">整章生成</option><option value="legacy_beats">逐幕生成</option></select></label>
+      <div class="inline-fields"><label>整章提纲目标字数<input v-model.number="settings.chapter_target_chars" type="number" min="1200" max="12000"></label><label>分幕篇幅基数<input v-model.number="settings.chars_per_beat" type="number" min="1"></label><label>默认温度<input v-model.number="settings.temperature" type="number" step="0.1"></label></div>
       <div class="inline-fields"><label>检索条数<input v-model.number="settings.retrieval_k_for_continuation" type="number"></label><label>摘要字数<input v-model.number="settings.summary_chars" type="number"></label></div>
       <label class="check"><input v-model="settings.retrieval_in_continuation" type="checkbox">续写时检索母本</label>
       <label class="check"><input v-model="settings.corpus_is_english" type="checkbox">母本是英文</label>
@@ -292,6 +378,18 @@ onMounted(() => { void load() })
       <label class="check"><input v-model="settings.traditional" type="checkbox">繁体输出</label>
     </section></div>
   <template v-else><section class="panel chapter-settings"><h2>第 {{ chapter }} 章规划</h2>
+    <details class="context-summary" v-if="contextSummary.book_overview || contextSummary.recent_summaries.length"><summary>查看本章使用的长期上下文</summary><div v-if="contextSummary.book_overview"><h3>全书概述</h3><p>{{ contextSummary.book_overview }}</p></div><div v-if="contextSummary.recent_summaries.length"><h3>最近章节摘要</h3><article v-for="item in contextSummary.recent_summaries" :key="item.chapter"><strong>第 {{ item.chapter }} 章</strong><p>{{ item.text }}</p></article></div></details>
+    <p v-if="savedContinuity === 'stale'" class="notice" role="status">承接正文已变化，已保存规划需要复核。开始续写时会用最新正文检查。</p>
+    <p v-else-if="savedContinuity === 'unchecked'" class="muted-note">已保存规划未按当前内容完成连续性检查，开始续写时会复核。</p>
+    <div v-if="continuityReview && continuityReview.status !== 'passed'" class="notice" role="status">
+      <strong>{{ continuityReview.message || '这份规划有连续性问题待核对' }}</strong>
+      <div v-for="(issue, index) in continuityReview.issues" :key="index">
+        <p>{{ issue.scope ? issue.scope + ' · ' : '' }}{{ issue.problem }} {{ issue.suggestion }}</p>
+        <ul><li v-for="(cite, citeIndex) in issue.citations" :key="citeIndex">
+          {{ cite.source_id === 'T01' ? '候选规划' : '第 ' + cite.chapter + ' 章' }} · {{ cite.quote }}
+        </li></ul>
+      </div>
+    </div>
     <details v-if="chapterStrategy" class="outline-source" open><summary>本章故事策略</summary>
       <p><strong>章节作用：</strong>{{ chapterStrategy.chapter_role }}</p>
       <p><strong>主线变化：</strong>{{ chapterStrategy.primary_change }}</p>
@@ -311,16 +409,26 @@ onMounted(() => { void load() })
     <details v-if="planningReview?.editorial_notes?.length"><summary>编辑提醒与修补记录（{{ planningReview.editorial_notes.length }} 项，仍需核对）</summary>
       <p v-for="(note, index) in planningReview.editorial_notes" :key="index" class="muted-note">{{ note.scope }}：{{ note.problem }} {{ note.suggestion }}</p>
     </details>
-    <div class="inline-fields"><label>章号<input v-model.number="chapter" type="number" min="1" @change="planFor(chapter); emit('chapter', chapter)"></label>
-          <label>单章分幕上限<input v-model.number="settings.beats_per_chapter" type="number" min="1" max="12" title="模型根据自然场景决定实际幕数，只限制最多输出多少幕"></label></div>
+    <label>章号<input v-model.number="chapter" type="number" min="1" @change="planFor(chapter); emit('chapter', chapter)"></label>
     <label>本章回目<input v-model="settings.chapter_title"></label>
-    <label>本章目标<textarea v-model="settings.chapter_brief" rows="4"></textarea></label>
+    <label>连续章节梗概<textarea v-model="settings.chapter_brief" rows="5"
+      placeholder="写一段即可：开篇遇到什么压力，人物作出什么选择，章末留下什么后果。"></textarea></label>
+    <div class="chapter-plan-actions">
+      <button type="button" @click="save()" :disabled="running || startingContinuation">保存本章规划</button>
+      <small>保存后，开始续写才会使用这份最新梗概。</small>
+    </div>
+    <button type="button" class="subtle" :disabled="running || !modelName" @click="draftOutline">
+      {{ activeTask === 'outline' ? '正在拟提纲…' : 'AI 拟整章提纲' }}
+    </button>
     <label>本章专属要求<textarea v-model="settings.chapter_requirements" rows="4"></textarea></label>
+    <details class="outline-source"><summary>可选分幕</summary>
+    <label v-if="hasOutline" class="check"><input v-model="preferBeats" type="checkbox">本次续写采用分幕</label>
+    <label>单章分幕上限<input v-model.number="settings.beats_per_chapter" type="number" min="1" max="12"></label>
     <div class="outline-heading"><div><span class="field-label">分幕大纲</span><p>按情节顺序阅读；展开“连续性依据”可核对人物在本幕知道什么。</p></div>
       <button :disabled="running || !modelName" @click="generatePlan"><span v-if="activeTask === 'plan'" class="button-spinner" aria-hidden="true"></span>{{ activeTask === 'plan' ? '正在生成回目与分幕…' : 'AI 提取回目与分幕' }}</button></div>
     <section v-if="beatViews.length" class="plan-revision-box">
       <div class="revision-copy"><span class="revision-mark">定向修订</span><div><h3>把发现的问题交回给模型</h3>
-        <p>{{ revisionScope === 'local' ? '修补具体幕的冲突、措辞或行为问题，未提及内容会尽量保留。' : '保留已写正文事实，但放弃当前分幕结构，重新确定本章在长期故事中的推进作用。' }}</p></div></div>
+        <p>旧分幕只作为参考，修订结果默认生成连续章节梗概，不再固定幕数。</p></div></div>
       <label>修订范围<select v-model="revisionScope"><option value="local">局部修补</option><option value="structural">整章重构（解决节奏与原地打转）</option></select></label>
       <textarea v-model="revisionIssues" rows="5" placeholder="例如：&#10;1. 第一幕与第三幕功能重复，请合并；&#10;2. 第二幕地点与工程设定冲突，请修正；&#10;3. 调查线索出现得太顺利，增加一个无法立即确认的歧义。"></textarea>
       <div class="revision-actions"><small>修订结果不会自动保存，可先检查新旧分幕。</small>
@@ -345,7 +453,7 @@ onMounted(() => { void load() })
     <details class="outline-source"><summary>编辑原始分幕文本</summary>
       <label>每行格式：幕号 | 幕名 | 内容<textarea v-model="beatsText" rows="12"></textarea></label>
       <p>这里的修改会实时反映到上方路线图；保存时仍使用兼容现有工程的分幕格式。</p>
-    </details></section>
+    </details></details></section>
     <section class="panel chapter-settings illustration-panel"><div class="illustration-head"><div><span class="eyebrow">章节图版 · {{ String(chapter).padStart(3, '0') }}</span><h2>本章插图</h2></div>
       <button :disabled="illustrationBusy || illustrationLoading || !modelName || chapter < 1" @click="generateIllustration">{{ illustrationBusy ? '生成中…' : illustrationSvg ? '重新生成插图' : '生成本章插图' }}</button></div>
       <label>生成方式<select v-model="settings.illustration_method" :disabled="illustrationBusy"><option value="free">自由 SVG 意象图</option></select></label>
@@ -353,5 +461,5 @@ onMounted(() => { void load() })
         <p v-else>{{ illustrationLoading ? '正在载入本章插图…' : '本章尚无插图。导出 Word 时将保留标题与正文，不插入图片。' }}</p></div>
       <p class="muted-note">不受素材目录限制：由模型自由设计构图，支持曲线、分组、渐变、透明度和裁剪。预览与 Word 共用 resvg 渲染。生成成功后替换旧图，失败保留原图。</p></section></template>
   <div class="sticky-actions"><button @click="save()">保存设定</button><button class="subtle" @click="load">重新载入</button>
-    <button v-if="mode === 'chapter'" class="continue-button" :disabled="startingContinuation || generating || running || !modelName || !parseBeats().length" @click="startContinuation"><span v-if="startingContinuation || generating" class="button-spinner" aria-hidden="true"></span>{{ startingContinuation ? '正在保存…' : generating ? '续写中…' : '开始续写' }}</button></div>
+    <button v-if="mode === 'chapter'" class="continue-button" :disabled="startingContinuation || generating || running || !modelName || !canContinue" @click="startContinuation"><span v-if="startingContinuation || generating" class="button-spinner" aria-hidden="true"></span>{{ startingContinuation ? '正在保存…' : generating ? '续写中…' : '开始续写' }}</button></div>
 </div></template>

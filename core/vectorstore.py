@@ -371,7 +371,7 @@ def update_vector_store(embedding_adapter, new_chapter: str, filepath: str,
 
 
 def delete_chapter_segments(embedding_adapter, chapter_number: int,
-                            filepath: str) -> int:
+                            filepath: str, *, strict: bool = False) -> int:
     """按 chapter 删除该章所有分段，返回删除条数。"""
     if chapter_number is None:
         return 0
@@ -392,15 +392,19 @@ def delete_chapter_segments(embedding_adapter, chapter_number: int,
 
             # 把剩余向量抽出来重建 FAISS（保持 id 连续，便于一一对应）
             remaining = conn.execute(
-                "SELECT id, chapter, seg_index, text FROM segments WHERE chapter!=? ORDER BY id",
+                "SELECT id, chapter, seg_index, text FROM segments WHERE chapter IS NULL OR chapter!=? ORDER BY id",
                 (int(chapter_number),),
             ).fetchall()
 
             # 重建 FAISS（如果还剩）
             dim = _get_dimension(conn)
             if dim is None:
+                if strict:
+                    raise ValueError("向量索引缺少维度信息")
                 return 0
             ix = _load_index(ix_path, dim)
+            if strict and ix.ntotal != len(remaining) + len(ids_to_remove):
+                raise ValueError("向量索引与分段记录不一致")
 
             if remaining:
                 # 把全部向量读出来，按 id 顺序取剩余的
@@ -432,6 +436,8 @@ def delete_chapter_segments(embedding_adapter, chapter_number: int,
         finally:
             conn.close()
     except Exception as e:
+        if strict:
+            raise
         logging.warning("按章删除分段失败: %s", e)
         return 0
 

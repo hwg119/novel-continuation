@@ -298,6 +298,61 @@ def forbidden_list(paras: list) -> str:
     return "\n".join(f"  - {it}…" for it in items) if items else "  (暂无)"
 
 
+def _model_review_and_revise_beat(llm, draft: str, beat: dict, previous_tail: str = "",
+                                  system: str = "", temperature: float = 0.35,
+                                  num_predict: int = 4096, run_log=None,
+                                  beat_index: int | None = None) -> str:
+    """用同一模型完成审稿和必要的最小修订。"""
+    review_prompt = f"""你现在是小说连续性审稿人。
+
+【上一段结尾】
+{previous_tail[-1800:]}
+
+【当前场景说明】
+{str(beat.get('desc') or '')[:3000]}
+
+【候选正文】
+{draft}
+
+只检查会影响读者理解的明确问题：地点转换是否缺少必要动机，时间先后是否无法成立，
+人物是否使用了尚未获得的信息。普通移动、省略等待、模糊时间、回忆、倒叙和文学性表达
+都允许。无法确认时使用 uncertain，不要补造事实。只返回 JSON，不要 Markdown：
+{{"status":"clear|needs_review|conflict","issues":[{{"type":"location|timeline|knowledge|transition","severity":"low|medium|high","judgment":"confirmed|uncertain","evidence":"原文短引","reason":"影响理解的原因","minimal_fix":"最小修订方向"}}]}}"""
+    review_raw = llm.complete(review_prompt, system=system, temperature=temperature,
+                              num_predict=min(num_predict, 1800), disable_thinking=True)
+    review = None
+    try:
+        match = re.search(r"\{.*\}", review_raw or "", flags=re.DOTALL)
+        review = json.loads(match.group(0)) if match else None
+    except (TypeError, ValueError, json.JSONDecodeError):
+        review = None
+    if run_log:
+        run_log.write("beat_continuity_review", beat_index=beat_index,
+                      review=review_raw, parsed_review=review)
+    issues = (review or {}).get("issues") if isinstance(review, dict) else []
+    confirmed = [item for item in issues if isinstance(item, dict)
+                 and item.get("judgment") == "confirmed"
+                 and item.get("severity") in {"medium", "high"}]
+    if not confirmed:
+        return draft
+    revise_prompt = f"""请修订下面的小说场景，解决审稿意见中 confirmed 的问题。
+保留原有视角、语气、人物关系和想象空间。只做最小修改，优先通过动作、对话或自然过渡
+完成修复，不新增精确日期、钟点、路线或解释性段落。只输出修订后的小说正文。
+
+【审稿意见】
+{json.dumps(confirmed, ensure_ascii=False)}
+
+【原正文】
+{draft}"""
+    revised = llm.complete(revise_prompt, system=system, temperature=temperature,
+                           num_predict=num_predict, disable_thinking=True)
+    revised = clean_text(revised, {})
+    if run_log:
+        run_log.write("beat_continuity_revision", beat_index=beat_index,
+                      issues=confirmed, revised_chars=len(revised))
+    return revised or draft
+
+
 # ----------------------------- 提示词 -----------------------------
 
 def build_beat_prompt(beat: dict, all_beats: list, written_paras: list,
@@ -357,6 +412,12 @@ def build_beat_prompt(beat: dict, all_beats: list, written_paras: list,
             "不同条目冲突时采用章节较新的记录。绝不可把‘当前是否未知’补写成确定事实。\n"
             + wiki_history[:2200] + "\n"
         )
+    book_overview = str(settings.get("_book_overview") or "").strip()
+    book_overview_block = (
+        "\n【截至本章前的全书概述】（只用于长期方向，不作为具体地点和时间证据）\n"
+        + book_overview[:6000] + "\n"
+        if book_overview else ""
+    )
 
     # 术语表：强制使用工程固定译名，避免译名漂移
     glossary_block = ""
@@ -432,7 +493,7 @@ def build_beat_prompt(beat: dict, all_beats: list, written_paras: list,
 
 【已写正文的末尾】（须自然衔接，但不得复述其字句）
 {tail}
-{previous_tail_block}{summaries_block}{wiki_block}
+{previous_tail_block}{summaries_block}{book_overview_block}{wiki_block}
 
 【已写过的段落开头（禁写清单，严禁写出雷同句子）】
 {forbidden_list(written_paras)}
@@ -456,7 +517,8 @@ def retrieve_context_for_beat(project_dir: str, embedding_cfg: dict,
                               query: str, k: int, glossary: dict = None,
                               source_query: str = "",
                               corpus_is_english: bool = True,
-                              glossary_hard_terms=None, return_details: bool = False):
+                              glossary_hard_terms=None, return_details: bool = False,
+                              before_chapter: int | None = None):
     """从工程向量库检索与 query 最相关的 k 段母本片段，返回拼接文本。
 
     失败时返回空字符串（续写流程可以容忍检索为空）。
@@ -482,6 +544,9 @@ def retrieve_context_for_beat(project_dir: str, embedding_cfg: dict,
             required_terms=required_terms,
             optional_terms=optional_terms,
         )
+        if before_chapter is not None:
+            results = [row for row in results
+                       if row.get("chapter") is None or row["chapter"] < before_chapter]
         context = "\n".join(row["text"] for row in results)[:2000]
         details = {
             "query": query,
@@ -572,6 +637,43 @@ SUMMARY_REVIEW_PROMPT = """请对照正文检查候选摘要是否遗漏了推�
 
 def _chapter_summary_path(project_dir: str, chapter_number: int) -> str:
     return os.path.join(chapters_dir(project_dir), f"chapter_summary_{chapter_number}.txt")
+
+
+def _book_overview_path(project_dir: str) -> str:
+    return os.path.join(chapters_dir(project_dir), "book_overview.txt")
+
+
+def read_book_overview(project_dir: str) -> str:
+    path = _book_overview_path(project_dir)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def write_book_overview(project_dir: str, text: str) -> None:
+    if not str(text or "").strip():
+        return
+    os.makedirs(chapters_dir(project_dir), exist_ok=True)
+    with open(_book_overview_path(project_dir), "w", encoding="utf-8") as fh:
+        fh.write(str(text).strip()[:12000] + "\n")
+
+
+def update_book_overview(llm: "ContinuationLLM", old: str, recent_summaries: list,
+                        chapter_number: int, max_chars: int = 6000) -> str:
+    """从已有全书概述和章节摘要增量更新长期故事概述。"""
+    prompt = f"""你是长篇小说的长期摘要编辑。
+【旧版全书概述】
+{old or '（尚未建立）'}
+【最近完成章节摘要】
+{json.dumps(recent_summaries[-8:], ensure_ascii=False)}
+请更新截至第 {chapter_number} 章的全书概述。只保留正文明确支持的长期事实、故事线状态、
+关键关系变化和未解决问题。新章节没有改变的内容保持原样，不要把临时地点、普通动作或推测
+写成长期设定，不要提前安排未来剧情。控制在 {max_chars} 字以内，输出完整概述正文，不要标题说明。"""
+    return (llm.complete(prompt, system="你只负责维护长期故事概述。",
+                         temperature=0.2, num_predict=max_chars * 2,
+                         disable_thinking=True) or "").strip()[:max_chars]
 
 
 def write_chapter_summary(project_dir: str, chapter_number: int,
@@ -733,7 +835,7 @@ def generate_chapter_by_beats(project_dir: str, settings: dict, llm: Continuatio
                               chapter_number: int = None, chapter_title: str = None,
                               beats: list = None, chars_per_beat: int = None,
                               temperature: float = None, embedding_cfg: dict = None,
-                              progress=None) -> dict:
+                              progress=None, *, continuity_check=None) -> dict:
     """逐幕生成一章，返回统计信息。
 
     ``embedding_cfg`` 若提供且 ``settings.get('retrieval_in_continuation')`` 为 True，
@@ -763,6 +865,8 @@ def generate_chapter_by_beats(project_dir: str, settings: dict, llm: Continuatio
 
     style = read_style_sample(project_dir, settings)
     local_settings = dict(settings)
+    if local_settings.get("use_previous_summaries", True):
+        local_settings["_book_overview"] = read_book_overview(project_dir)
     local_settings["chapter_title"] = chapter_title
 
     # 是否启用 RAG 检索
@@ -836,7 +940,7 @@ def generate_chapter_by_beats(project_dir: str, settings: dict, llm: Continuatio
                 glossary=settings.get("glossary") or {}, source_query=source_query,
                 corpus_is_english=corpus_is_english,
                 glossary_hard_terms=settings.get("glossary_hard_terms") or [],
-                return_details=True,
+                return_details=True, before_chapter=chapter_number,
             )
             total_retrieved_chars += len(retrieved)
             run_log.write("retrieval_completed", beat_index=i,
@@ -859,6 +963,7 @@ def generate_chapter_by_beats(project_dir: str, settings: dict, llm: Continuatio
             previous_chapter_tail=previous_chapter_tail if i == 1 else "",
             audit=run_log,
         )
+        prompt += local_settings.get("_generation_continuity_context", "")
         if progress:
             progress("beat_start", {"index": i, "total": len(beats),
                                     "num": beat.get("num", ""),
@@ -931,6 +1036,22 @@ def generate_chapter_by_beats(project_dir: str, settings: dict, llm: Continuatio
                           elapsed_ms=round((time.monotonic() - llm_started) * 1000), error=error)
             run_log.write("run_failed", error=error)
             raise ValueError(error)
+        draft_text = "\n\n".join(paras)
+        if local_settings.get("continuity_llm_review", True):
+            try:
+                reviewed_text = _model_review_and_revise_beat(
+                    llm, draft_text, beat,
+                    previous_tail=previous_chapter_tail if i == 1 else (written[-1] if written else ""),
+                    system=local_settings.get("system_prompt", ""),
+                    temperature=min(float(temperature if temperature is not None else 0.8), 0.45),
+                    num_predict=int(chars_per_beat * 2.6), run_log=run_log, beat_index=i)
+                if reviewed_text != draft_text:
+                    revised_paras, revised_dropped = dedupe(paragraphs(reviewed_text))
+                    if sum(len(p) for p in revised_paras) >= min_beat_chars:
+                        paras, dropped = revised_paras, revised_dropped
+            except Exception as review_error:
+                run_log.write("beat_continuity_review_failed", beat_index=i,
+                              error=str(review_error))
         total_dropped += dropped
         written.extend(paras)
         next_beat = beats[i] if i < len(beats) else None
@@ -945,9 +1066,8 @@ def generate_chapter_by_beats(project_dir: str, settings: dict, llm: Continuatio
             "status": "issues" if quality_warnings else "passed",
         })
 
-        # 每幕落盘一次。
-        body = "\n\n".join(written)
-        save_chapter(project_dir, chapter_number, chapter_title, body)
+        if continuity_check is None:
+            save_chapter(project_dir, chapter_number, chapter_title, "\n\n".join(written))
         run_log.write(
             "beat_completed", beat_index=i, beat_name=beat.get("name", ""),
             elapsed_ms=round((time.monotonic() - llm_started) * 1000),
@@ -967,6 +1087,8 @@ def generate_chapter_by_beats(project_dir: str, settings: dict, llm: Continuatio
             })
 
     body = "\n\n".join(written)
+    if continuity_check is not None:
+        continuity_check("body", body)
     path = save_chapter(project_dir, chapter_number, chapter_title, body)
 
     # 生成并写入本章节摘要
@@ -980,6 +1102,18 @@ def generate_chapter_by_beats(project_dir: str, settings: dict, llm: Continuatio
             run_log.write("summary_created", chapter_number=chapter_number, chars=len(new_summary))
             if progress:
                 progress("summary_done", {"chapter": chapter_number, "chars": len(new_summary)})
+        try:
+            overview = update_book_overview(
+                llm, read_book_overview(project_dir),
+                _scan_existing_summaries(project_dir, chapter_number + 1),
+                chapter_number)
+            if overview:
+                write_book_overview(project_dir, overview)
+                run_log.write("book_overview_updated", chapter_number=chapter_number,
+                              chars=len(overview))
+        except Exception as overview_error:
+            run_log.write("book_overview_update_failed", chapter_number=chapter_number,
+                          error=str(overview_error))
 
     run_log.write("run_completed", chars=len(body), beats=len(beats),
                   retrieved_chars=total_retrieved_chars, summary_chars=len(new_summary))
@@ -1010,7 +1144,8 @@ def build_natural_chapter_prompt(settings: dict, beats: list[dict], style: str,
         (f"- {beat.get('name', '')}（只保留这一高层方向，重新构思具体事件）"
          if from_scratch else f"- {beat.get('name', '')}：{beat.get('desc', '')}")
         for beat in beats if isinstance(beat, dict)
-    ) or "- 依据本章目标自然展开"
+    )
+    scene_context = f"【可选场景参考】\n{opportunities}\n" if opportunities else ""
     summaries = "\n".join(f"- 第{number}章：{summary}" for number, summary in (previous_summaries or []))
     glossary = settings.get("glossary") or {}
     glossary_text = "\n".join(
@@ -1036,12 +1171,11 @@ def build_natural_chapter_prompt(settings: dict, beats: list[dict], style: str,
 【本章回目】
 {settings.get('chapter_title', '') or '(未填写)'}
 
-【本章核心目标】
+【整章提纲】
 {settings.get('chapter_brief', '') or '(依据上下文自然推进)'}
 {planning_input_prompt(settings)}
 
-【规划中的故事机会】
-{opportunities}
+{scene_context}
 
 【最近章节摘要】
 {summaries or '(未提供)'}
@@ -1076,15 +1210,17 @@ def generate_chapter_naturally(project_dir: str, settings: dict, llm: Continuati
                                chapter_number: int = None, chapter_title: str = None,
                                beats: list = None, chars_per_beat: int = None,
                                temperature: float = None, embedding_cfg: dict = None,
-                               progress=None) -> dict:
+                               progress=None, *, continuity_check=None) -> dict:
     """Generate a chapter as one continuous narrative; scenes remain implicit."""
     beats = beats or settings.get("beats") or []
-    if not beats:
-        raise ValueError("没有章节规划。请先填写章节目标或生成规划。")
+    if not beats and not str(settings.get("chapter_brief") or "").strip():
+        raise ValueError("请先填写整章提纲或可选分幕。")
     chars_per_beat = int(chars_per_beat or settings.get("chars_per_beat", 600))
     chapter_number = int(chapter_number or settings.get("chapter_number", 101))
     chapter_title = chapter_title or settings.get("chapter_title", "") or f"第{chapter_number}章"
-    target_chars = max(1200, min(12000, chars_per_beat * max(1, len(beats))))
+    planned_chars = (chars_per_beat * len(beats) if beats
+                     else int(settings.get("chapter_target_chars") or 4500))
+    target_chars = max(1200, min(12000, planned_chars))
 
     from core.run_log import GenerationRunLogger
     run_log = GenerationRunLogger(project_dir, chapter_number)
@@ -1092,6 +1228,8 @@ def generate_chapter_naturally(project_dir: str, settings: dict, llm: Continuati
                   model=getattr(llm, "cfg", {}).get("model_name", ""),
                   temperature=temperature, generation_mode="natural_chapter")
     local_settings = dict(settings)
+    if local_settings.get("use_previous_summaries", True):
+        local_settings["_book_overview"] = read_book_overview(project_dir)
     local_settings["chapter_title"] = chapter_title
     style = read_style_sample(project_dir, settings)
 
@@ -1110,7 +1248,8 @@ def generate_chapter_naturally(project_dir: str, settings: dict, llm: Continuati
             project_dir, embedding_cfg, query, int(settings.get("retrieval_k_for_continuation", 3) or 3),
             glossary=settings.get("glossary") or {}, source_query=query,
             corpus_is_english=bool(settings.get("corpus_is_english", False)),
-            glossary_hard_terms=settings.get("glossary_hard_terms") or [], return_details=True)
+            glossary_hard_terms=settings.get("glossary_hard_terms") or [], return_details=True,
+            before_chapter=chapter_number)
         run_log.write("retrieval_completed", scope="whole_chapter", **retrieval_details)
 
     from core.auto_wiki import wiki_context as load_wiki_context
@@ -1119,6 +1258,7 @@ def generate_chapter_naturally(project_dir: str, settings: dict, llm: Continuati
     prompt = build_natural_chapter_prompt(
         local_settings, beats, style, target_chars, previous[-3:], previous_chapter_tail,
         retrieved, wiki, audit=run_log)
+    prompt += local_settings.get("_generation_continuity_context", "")
     if progress:
         progress("chapter_start", {"chapter": chapter_number, "target_chars": target_chars})
     run_log.write("chapter_model_request", prompt=prompt, disable_thinking=True)
@@ -1134,12 +1274,23 @@ def generate_chapter_naturally(project_dir: str, settings: dict, llm: Continuati
         error = f"整章输出过短（{len(body)} 字符，最低需要 {min_chars} 字符）"
         run_log.write("run_failed", error=error)
         raise ValueError(error)
+    if continuity_check is not None:
+        continuity_check("body", body)
     path = save_chapter(project_dir, chapter_number, chapter_title, body)
     summary = ""
     if settings.get("use_previous_summaries", True):
         summary = generate_chapter_summary(llm, body, int(settings.get("summary_chars", DEFAULT_SUMMARY_CHARS) or DEFAULT_SUMMARY_CHARS))
         if summary:
             write_chapter_summary(project_dir, chapter_number, summary)
+            try:
+                overview = update_book_overview(
+                    llm, read_book_overview(project_dir),
+                    _scan_existing_summaries(project_dir, chapter_number + 1), chapter_number)
+                if overview:
+                    write_book_overview(project_dir, overview)
+            except Exception as overview_error:
+                run_log.write("book_overview_update_failed", chapter_number=chapter_number,
+                              error=str(overview_error))
     section = {"beat_index": 1, "num": "", "name": "完整章节", "desc": "连续叙事正文",
                "text": body, "issues": [], "status": "passed", "section_kind": "chapter"}
     run_log.write("run_completed", chars=len(body), generation_mode="natural_chapter",
@@ -1156,12 +1307,21 @@ def generate_chapter(project_dir: str, settings: dict, llm: ContinuationLLM,
                      chapter_number: int = None, chapter_title: str = None,
                      beats: list = None, chars_per_beat: int = None,
                      temperature: float = None, embedding_cfg: dict = None,
-                     progress=None) -> dict:
+                     progress=None, *, continuity_check=None) -> dict:
     """Generate naturally by default; retain the legacy beat loop as fallback."""
     mode = str(settings.get("chapter_generation_mode") or "natural_chapter").strip().lower()
     generator = generate_chapter_by_beats if mode in {"beats", "legacy_beats", "by_beats"} else generate_chapter_naturally
+    if continuity_check is not None:
+        from core.plan_continuity import plan_candidate_text
+
+        scenes = beats or settings.get("beats") or []
+        evidence = continuity_check("plan", plan_candidate_text({**settings, "beats": scenes}, bool(scenes)))
+        if evidence:
+            settings = dict(settings)
+            settings["_generation_continuity_context"] = evidence
     return generator(project_dir, settings, llm, chapter_number, chapter_title, beats,
-                     chars_per_beat, temperature, embedding_cfg, progress)
+                     chars_per_beat, temperature, embedding_cfg, progress,
+                     continuity_check=continuity_check)
 
 
 def suggest_beats(settings: dict, llm: ContinuationLLM, num_beats: int = 6) -> list:
@@ -1606,7 +1766,7 @@ def _review_chapter_plan(llm: ContinuationLLM, draft: dict, num_beats: int,
 {json.dumps(state_records, ensure_ascii=False)}
 【分类证据目录｜逐条引用对应来源编号】
 {json.dumps(sources, ensure_ascii=False)}
-候选当前包含 {num_beats} 幕。{'用户明确要求固定幕数，审查不得建议改变数量。' if preserve_beat_count else '当前数量不是目标；若相邻内容属于同一自然场景，必须指出并建议合并，允许重写后少于当前幕数。'}只返回本步骤的 JSON 审查结果。"""
+候选当前包含 {num_beats} 幕。地点和时间只按叙事连续性判断，不要求每幕有具体日期、钟点或移动路线；普通转场、省略等待、回忆、倒叙和并行叙事均可成立。无法确认时标记 uncertain，不要补造事实。{'用户明确要求固定幕数，审查不得建议改变数量。' if preserve_beat_count else '当前数量不是目标；若相邻内容属于同一自然场景，必须指出并建议合并，允许重写后少于当前幕数。'}只返回本步骤的 JSON 审查结果。"""
 
     try:
         if audit:
@@ -2178,15 +2338,98 @@ def revise_chapter_plan(settings: dict, llm: ContinuationLLM, num_beats: int,
     if not issues:
         raise ValueError("请先填写需要修改的问题点。")
     if revision_scope in {"structural", "regenerate"}:
-        rebuilt_settings = {**settings, "_planning_request": issues,
-                            "_planning_mode": "rebuild"}
+        # 整章重构也统一产出连续章节梗概，不再回到固定分幕工作流。
+        revision_scope = "local"
+        settings["planning_output_mode"] = "synopsis"
         if progress:
-            progress("正在放弃旧分幕结构，从长期故事状态重新确定本章方向")
-        return suggest_chapter_plan(
-            rebuilt_settings, llm, num_beats, previous_context, wiki_history,
-            progress=progress, audit=audit, project_dir=project_dir)
+            progress("正在放弃旧分幕结构，重新生成连续章节梗概")
     if revision_scope != "local":
         raise ValueError("分幕修订范围无效")
+    if settings.get("planning_output_mode", "synopsis") == "synopsis":
+        intent_prompt = f"""从旧规划中提取仍值得参考的高层故事意图。
+只保留本章核心变化、人物关系方向、必须出现的后果和未解决问题。
+旧规划中的地点、时间、人物组合、对白、道具、场景顺序和具体动作全部视为可替换内容，
+除非用户问题明确要求保留，否则不要提取。只返回 JSON，不要解释。
+{{"chapter_goal":"","character_arcs":[],"required_consequences":[],"open_questions":[]}}
+【旧规划】{json.dumps(current_beats, ensure_ascii=False)}
+【用户问题】{issues[:5000]}"""
+        intent_raw = llm.complete(intent_prompt, system="你只负责提炼旧规划的高层意图。",
+                                  temperature=0.1, num_predict=1400, disable_thinking=True)
+        intent_match = re.search(r"\{.*\}", intent_raw or "", flags=re.DOTALL)
+        try:
+            old_intent = json.loads(intent_match.group(0)) if intent_match else {}
+        except (TypeError, ValueError, json.JSONDecodeError):
+            old_intent = {}
+        state_prompt = f"""从章节目标、近期上下文和旧规划中提取本章实际涉及人物的最近确认状态。
+只返回 JSON 数组，每项包含 character、location、time、known、constraints、confidence、evidence。
+没有证据的字段留空，不要猜测，不要安排新事件。
+【章节目标】{settings.get('chapter_brief') or ''}
+【近期上下文】{previous_context[:7500]}
+【旧规划提炼出的高层意图】{json.dumps(old_intent, ensure_ascii=False)}"""
+        state_raw = llm.complete(state_prompt, system="你只负责提取人物连续性状态。",
+                                 temperature=0.1, num_predict=1800, disable_thinking=True)
+        state_match = re.search(r"\[.*\]", state_raw or "", flags=re.DOTALL)
+        try:
+            character_states = json.loads(state_match.group(0)) if state_match else []
+        except (TypeError, ValueError, json.JSONDecodeError):
+            character_states = []
+        filter_prompt = f"""请根据人物最近确认状态，重新筛选旧规划提炼出的高层意图。
+保留仍然适合本章的故事方向和具体细节，删除与人物地点、时间、已知信息或行动限制冲突的内容。
+无法确认的内容不要写入可直接采用的内容。不要输出可信度、状态、分类或筛选标记，也不要解释筛选过程。
+只返回 JSON，字段为 chapter_direction、usable_details、open_questions。
+【人物最近确认状态】{json.dumps(character_states, ensure_ascii=False)}
+【旧规划提炼】{json.dumps(old_intent, ensure_ascii=False)}"""
+        filtered_raw = llm.complete(filter_prompt, system="你只负责核对规划意图与人物状态。",
+                                    temperature=0.1, num_predict=1600, disable_thinking=True)
+        filtered_match = re.search(r"\{.*\}", filtered_raw or "", flags=re.DOTALL)
+        try:
+            filtered_intent = json.loads(filtered_match.group(0)) if filtered_match else old_intent
+        except (TypeError, ValueError, json.JSONDecodeError):
+            filtered_intent = old_intent
+        prompt = f"""你是长篇小说编辑。请根据上一章结尾、当前章节目标、旧规划和用户问题，
+输出一份连续章节梗概。先遵守【本章人物最近确认状态】，再安排事件。旧分幕只提供事件意图，
+其中的地点、时间、人物在场和信息权限都必须重新核对，和人物状态冲突时删除旧地点，不得折中保留。
+不要保留固定幕数，不要输出场景编号、地点字段或幕字段。
+按自然场景或因果转折分成 3 至 6 个段落，段落之间空一行，每段只承担一个连续动作或关系变化，
+不要把整章写成一个长段落。
+【本章人物最近确认状态】
+{json.dumps(character_states, ensure_ascii=False)}
+人物状态优先于旧规划。每段先保持人物所在地稳定，再推进动作。人物只能看到、听到或被明确告知自己能够接触的信息；
+不同地点的人物线必须分段，不得让不在场人物直接观察另一地点的行为。人物移动可以发生，但必须写出最短的行动或消息过渡。
+人物状态只用于约束地点、时间和信息权限，不得替代或改变本章目标。必须优先落实本章目标和用户明确要求，
+并让人物状态服务于这条主线；校园日常、家庭日常或其他支线只能在推动主线时保留。
+梗概要说明起点、主要因果链、关键选择、地点和时间的自然关系，以及章末变化。只使用已有事实，
+不确定处保留不确定，不要补造日期、移动路线或新谜团。输出 JSON：
+{{"title":"回目","chapter_synopsis":"连续章节梗概","chapter_brief":"本章目标"}}
+【用户问题】{issues[:5000]}
+【根据人物状态筛选后的旧规划参考内容】{json.dumps(filtered_intent, ensure_ascii=False)}
+【近期上下文】{previous_context[:7500]}
+【本章目标】{settings.get('chapter_brief') or '承接上一章并产生明确变化'}"""
+        raw = llm.complete(prompt, system="你只负责连续章节梗概规划并输出 JSON。",
+                           temperature=0.3, num_predict=2600, disable_thinking=True)
+        data = _first_json_object(raw)
+        synopsis = str(data.get("chapter_synopsis") or data.get("chapter_brief") or "").strip()
+        if not synopsis:
+            raise ValueError("模型未返回有效的连续章节梗概")
+        continuity_prompt = f"""请把下面的连续章节梗概理解为一组连续的叙事状态变化。
+对每个自然段判断当前人物和局面如何变化，以及下一段是否能从上一段结束状态自然开始。
+如果某段无法自然推出，请在不改变本章主线和合理细节的前提下做最小改写。
+保留能够服务故事的具体细节，删除或调整无法成立的连接，不补造精确日期、路线或解释性背景。
+只输出修订后的连续章节梗概，不要输出检查列表、标签或说明。段落之间空一行。
+【人物最近确认状态】{json.dumps(character_states, ensure_ascii=False)}
+【本章目标】{settings.get('chapter_brief') or '承接上一章并产生明确变化'}
+【连续章节梗概】
+{synopsis}"""
+        reviewed_synopsis = llm.complete(
+            continuity_prompt, system="你只负责复核叙事状态是否连续，并进行最小修订。",
+            temperature=0.2, num_predict=3000, disable_thinking=True)
+        if reviewed_synopsis and reviewed_synopsis.strip():
+            synopsis = reviewed_synopsis.strip()
+        title = _plan_title(data.get("title"), settings.get("chapter_number"))
+        return {"chapter_title": title, "beats": [], "chapter_synopsis": synopsis,
+                "chapter_brief": str(data.get("chapter_brief") or synopsis).strip(),
+                "planning_review": {"status": "needs_review", "source": "synopsis_revision"},
+                "continuity_review": {"status": "unchecked"}}
     current = {
         "title": str(settings.get("chapter_title") or "").strip(),
         "beats": current_beats,

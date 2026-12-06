@@ -12,7 +12,7 @@ from pathlib import Path
 from core.project_manager import chapter_path, load_project_settings, settings_for_chapter
 
 
-ARTIFACT_GUIDANCE = '''工作对象统一在 artifacts 中提供：id 标识版本，kind 区分 plan（分幕）、text（正文）、audit（审校）、illustration（插图）。标题可重复；时间、来源、状态、preview 和 work_focus 帮助理解指代。候选不代表已保存，也不代表历史已发生。
+ARTIFACT_GUIDANCE = '''工作对象统一在 artifacts 中提供：id 标识版本，kind 区分 plan（章节规划，旧数据可能含分幕字段）、text（正文）、audit（审校）、illustration（插图）。标题可重复；时间、来源、状态、preview 和 work_focus 帮助理解指代。候选不代表已保存，也不代表历史已发生。
 结合本次要求及对话自行选 target_artifact_id，简述 artifact_selection_reason。不按同名数量机械追问；简称、最后一版、继续改可结合对话与当前工作对象理解。没有指定时优先延续相应类型当前工作对象，否则选择最新可用候选，再退回已保存内容。真正无法判断且不同选择会实质影响结果时才追问。
 分幕修订目标须 kind=plan，正文修订须 kind=text。讨论指定版本也选 ID，程序将读取该对象而不是其他稿。重新构建不沿用旧稿。需要更多内容时用 list_artifacts、read_artifact 工具，不凭聊天里旧描述冒充当前内容。
 承接先前讨论、要求或澄清时，自主结合上下文整理具体 requirements，不能只转抄当前短句。source_request_turn 可标明来源请求 ID，仅作追溯，程序不拼接聊天原文替代操作要求。用户未授权新操作时不要重复执行。'''

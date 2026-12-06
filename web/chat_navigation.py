@@ -4,7 +4,7 @@ import json
 FEATURES = {
     'project_import': {'view': 'projects', 'label': '打开工程与母本', 'help': '新建工程；导入已有工程目录或 project.json；选择 TXT 母本文件切分导入；更新向量库。'},
     'model_config': {'view': 'config', 'label': '打开全局配置', 'help': '配置大模型、默认模型、向量模型并测试连接。'},
-    'chapter_settings': {'view': 'settings', 'label': '打开续写设定', 'help': '全书规则、当前章回目分幕、摘要和 SVG 插图生成。'},
+    'chapter_settings': {'view': 'settings', 'label': '打开章节规划', 'help': '全书规则、当前章回目、连续章节梗概、摘要和 SVG 插图生成。'},
     'novel': {'view': 'write', 'label': '打开小说全文', 'help': '查看正文、阅读模式、书签、语义搜索、英语学习版和 Word 导出。'},
     'story_review': {'view': 'quality', 'label': '打开审校与修订', 'help': '故事审校、导入修订要求、执行修订、查看并应用修订稿。'},
     'revisions': {'view': 'revision', 'label': '查看修订稿', 'help': '章节修订版本与正文高亮差异比较。'},
@@ -39,13 +39,13 @@ def reply_navigation_context(links):
     for link in links:
         if link.get('view') == 'settings' and type(link.get('chapter')) is int:
             inline_plan = True
-            buttons.append({'label':'在对话中生成／修改分幕', 'chapter':link['chapter'], 'action':'plan_reply'})
-            buttons.append({**link, 'label':'打开续写设定（可选）'})
+            buttons.append({'label':'在对话中创建／修改章节规划', 'chapter':link['chapter'], 'action':'plan_reply'})
+            buttons.append({**link, 'label':'打开章节规划（可选）'})
         else:
             buttons.append(link)
-    instruction = ('涉及落实本条分幕建议时，优先说点击“在对话中生成／修改分幕”，结果在聊天中展示，用户确认后保存。'
-                   '“打开续写设定（可选）”仅供想手动编辑的用户选择，不要把跳转描述为必经步骤。'
-                   '根据上下文判断大纲是否存在，不声称尚无分幕的章节已有大纲。\n') if inline_plan else ''
+    instruction = ('涉及落实本条章节规划建议时，优先说点击“在对话中创建／修改章节规划”，结果在聊天中展示，用户确认后保存。'
+                   '“打开章节规划（可选）”仅供想手动编辑的用户选择，不要把跳转描述为必经步骤。'
+                   '根据上下文判断章节规划是否存在，不要把兼容旧字段误说成当前仍采用分幕。\n') if inline_plan else ''
     return '\n【本次实际提供的跳转按钮】\n' + json.dumps(buttons, ensure_ascii=False) + (
         '\n仅可指引用户点击此清单内的按钮，名称必须一致。功能目录和处理提示不是按钮清单。'
         '清单为空时禁止说“点击下方按钮”，改为说明左侧导航入口。\n') + instruction

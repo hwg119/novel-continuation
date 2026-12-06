@@ -5,10 +5,10 @@ from core.agent_skill import load_agent_skill
 SKILL_MODES = {
     'project-guide': {'': '项目功能与页面使用咨询'},
     'chapter-planning': {
-        'discussion': '讨论或评估分幕：故事推进、连续性、因果与改进方向，自然语言回复',
-        'draft': '设计章节与分幕', 'review': '结构化规划审查',
-        'repair': '按明确目标定向修订规划', 'user-acceptance': '对照完整目标验收分幕修订'},
-    'chapter-writing': {'': '根据分幕续写章节'},
+        'discussion': '讨论或评估章节规划：故事推进、连续性、因果与改进方向，自然语言回复',
+        'draft': '设计章节回目与连续梗概', 'review': '章节规划审查',
+        'repair': '按明确目标定向修订章节规划', 'user-acceptance': '对照完整目标验收章节规划修订'},
+    'chapter-writing': {'': '根据连续章节梗概续写章节'},
     'story-audit': {'': '评估正文的主线逻辑与可选情节增强'},
     'chapter-revision': {'local': '局部正文修订', 'whole': '全文修订', 'acceptance': '正文修订验收'},
     'prose-polish': {'': '改善表达与行文风格'},

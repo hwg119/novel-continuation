@@ -22,7 +22,28 @@ from core.project_manager import (DEFAULT_PROJECT_SETTINGS, chapter_path, create
                                   settings_for_chapter)
 from core.utils import read_file
 from core.plan_run_log import PlanRunLogger
+from core.plan_continuity import check_plan_candidate, history_fingerprint
 from web.jobs import JobStore
+
+
+def approved_plan_review(project, number, plan, result):
+    from core.plan_continuity import plan_continuity_status, plan_candidate_text
+
+    review = result.get("continuity_review") or {}
+    if review.get("chapter") != number or type(review.get("use_beats")) is not bool:
+        raise HTTPException(409, "该规划尚未完成连续性检查，请重新生成或人工核对。")
+    # 连续梗概保存时，后端会把梗概同步到 chapter_brief 并清空 beats；
+    # 生成阶段的候选哈希可能基于临时输入，保存前按最终持久化形态重算。
+    if not review.get("use_beats") and plan.get("chapter_synopsis"):
+        review = dict(review)
+        review["candidate"] = __import__("hashlib").sha256(
+            plan_candidate_text(plan, False).encode()).hexdigest()
+    status = plan_continuity_status(project, number, {**plan, "continuity_review": review},
+                                    review["use_beats"])
+    editorial = (result.get("planning_review") or {}).get("status")
+    if status != "passed" or editorial in {"needs_review", "incomplete"}:
+        raise HTTPException(409, "规划内容或承接正文已变化，或仍有问题待核对。")
+    return review
 
 
 class NamedConfig(BaseModel):
@@ -64,12 +85,15 @@ class GenerateRequest(BaseModel):
     model_name: str = ""
     title: str = ""
     beats_limit: int | None = None
+    use_beats: bool | None = None
     overwrite: bool = False
     regenerate_from_scratch: bool = False
     requirements: str = ""
 
 
 class ChapterRequest(BaseModel):
+    # 新规划默认输出连续章节梗概。旧分幕规划仍可由显式调用兼容。
+    outline_only: bool = True
     plan_baseline: dict = Field(default_factory=dict)
     work_object: dict = Field(default_factory=dict)
     revision_source: dict | None = None
@@ -435,6 +459,29 @@ def register_features(app: FastAPI, workspace_root: str,
     def put_settings(project_id: str, payload: dict):
         path = project_path(project_id)
         settings = load_project_settings(path)
+        plans = payload.get("chapter_plans")
+        if isinstance(plans, dict):
+            old_plans = settings.get("chapter_plans") or {}
+            for key, plan in plans.items():
+                if isinstance(plan, dict):
+                    plan.pop("continuity_review", None)
+                    old_review = (old_plans.get(key) or {}).get("continuity_review")
+                    if old_review:
+                        plan["continuity_review"] = old_review
+                # 连续章节梗概是当前规划时，旧分幕不能继续参与正文生成。
+                if isinstance(plan, dict) and plan.get("chapter_synopsis") and not plan.get("use_beats"):
+                    plan["beats"] = []
+        current_number = str(payload.get("chapter_number") or settings.get("chapter_number") or "")
+        current_plan = plans.get(current_number) if isinstance(plans, dict) else None
+        if isinstance(current_plan, dict) and current_plan.get("chapter_synopsis") and not current_plan.get("use_beats"):
+            current_plan["beats"] = []
+        if job_id := payload.get("auto_plan_job"):
+            number = int(payload.get("chapter_number") or 0)
+            job = jobs.get(path, job_id)
+            plan = plans.get(str(number)) if isinstance(plans, dict) else None
+            if not isinstance(plan, dict) or not job or job.get("status") != "completed" or job.get("kind") != "plan":
+                raise HTTPException(409, "找不到可自动保存的规划任务。")
+            plan["continuity_review"] = approved_plan_review(path, number, plan, job.get("result") or {})
         allowed = set(DEFAULT_PROJECT_SETTINGS) | {
             "glossary", "glossary_hard_terms", "retrieval_in_continuation",
             "retrieval_k_for_continuation", "corpus_is_english",
@@ -641,10 +688,55 @@ def register_features(app: FastAPI, workspace_root: str,
         if payload.requirements.strip():
             settings['_planning_request'] = payload.requirements.strip()
         settings['_planning_mode'] = 'rebuild'
+        history = history_fingerprint(path, payload.number)
         previous = _planning_context(path, project_settings, payload.number)
         from core.auto_wiki import wiki_context
         wiki = wiki_context(path, previous, before_chapter=payload.number)
         model_cfg = llm(payload.model_name)
+
+        def checked(result, model, update, use_beats):
+            plan = {**settings, **result}
+            review = check_plan_candidate(path, payload.number, plan, use_beats, model, history, update)
+            update("规划连续性检查已结束", review)
+            return {**result, "continuity_review": review}
+
+        if payload.outline_only:
+            from core.continuation import _first_json_object
+            from core.story_state import story_direction_context
+
+            def draft_outline(update):
+                update("正在拟定整章因果提纲")
+                direction = story_direction_context(path, payload.number)
+                direction.pop("recent_summaries", None)
+                if int(direction["stored_state"].get("updated_through_chapter") or 0) >= payload.number:
+                    direction.pop("stored_state")
+                    direction["stored_state_is_current"] = False
+                prompt = f"""为第 {payload.number} 章拟一段可直接指导整章写作的因果提纲。
+写清开篇压力、人物选择和章末后果。让后续事件由前面的选择或后果引出。
+提纲写成一段连贯文字，不分幕、不列逐场任务。沿用已确认的事实，避免自行确定未知身份或地点。
+输出 JSON，包含 chapter_title（回目）和 chapter_brief（整章提纲）。
+
+作品背景：{settings.get('background', '')}
+本章现有方向：{settings.get('chapter_brief', '')}
+本章要求：{settings.get('chapter_requirements', '')}
+附加要求：{settings.get('extra_requirements', '')}
+近期正文与摘要：{previous}
+历史参考：{wiki}
+截至前章的故事方向：{json.dumps(direction, ensure_ascii=False)}
+"""
+                model = ContinuationLLM(model_cfg)
+                raw = model.complete(
+                    prompt, system="你是长篇小说编辑，只输出 JSON。",
+                    temperature=0.3, num_predict=1200, disable_thinking=True)
+                result = _first_json_object(raw)
+                brief = result.get("chapter_brief")
+                if not isinstance(brief, str) or not brief.strip():
+                    raise ValueError("模型未返回有效的整章提纲")
+                return checked({"chapter_brief": brief.strip(), "chapter_synopsis": brief.strip(),
+                                "chapter_title": str(result.get("chapter_title") or "")},
+                               model, update, False)
+
+            return jobs.start(path, "plan", draft_outline)
 
         def work(update, job_id):
             audit = PlanRunLogger(
@@ -654,13 +746,15 @@ def register_features(app: FastAPI, workspace_root: str,
             update("已启用 LangGraph 规划流程", {"workflow_thread": job_id,
                    "model_name": payload.model_name, "chapter_number": payload.number})
             try:
+                model = ContinuationLLM(model_cfg)
                 result = run_planning_workflow(
-                    path, job_id, ContinuationLLM(model_cfg), lambda message: update(message), audit,
+                    path, job_id, model, lambda message: update(message), audit,
                     initial={"settings": settings, "chapter_number": payload.number,
                              "model_name": payload.model_name,
                              "num_beats": int(settings.get("beats_per_chapter") or 10),
                              "previous_context": previous, "wiki_history": wiki,
                              "fingerprint": planning_fingerprint(path, payload.number)})
+                result = checked(result, model, update, True)
                 audit.write("run_completed", result=result)
                 return {**result, "log_path": str(audit.path)}
             except Exception as exc:
@@ -688,14 +782,18 @@ def register_features(app: FastAPI, workspace_root: str,
         if planning_fingerprint(path, state["chapter_number"]) != state["fingerprint"]:
             raise HTTPException(409, "工程设定或近期正文、摘要已变化，请重新规划")
         model_cfg = llm(state["model_name"])
+        history = history_fingerprint(path, state["chapter_number"])
         def work(update, new_job_id):
             audit = PlanRunLogger(path, new_job_id, model_cfg.get("model_name", ""),
                                   state["chapter_number"], secrets=(model_cfg.get("api_key", ""),))
             update("从 LangGraph 检查点继续规划", {"workflow_thread": thread_id,
                    "model_name": state["model_name"], "chapter_number": state["chapter_number"],
                    "log_path": str(audit.path)})
-            result = run_planning_workflow(path, thread_id, ContinuationLLM(model_cfg),
+            model = ContinuationLLM(model_cfg)
+            result = run_planning_workflow(path, thread_id, model,
                                            lambda message: update(message), audit)
+            result["continuity_review"] = check_plan_candidate(
+                path, state["chapter_number"], {**state["settings"], **result}, True, model, history, update)
             audit.write("run_completed", result=result)
             return {**result, "resumed": True}
         return jobs.start(path, "plan", work, pass_job_id=True)
@@ -719,6 +817,7 @@ def register_features(app: FastAPI, workspace_root: str,
         plan.update({key: result[key] for key in
                      ("chapter_title", "beats", "chapter_strategy", "progress_review", "planning_review")
                      if key in result})
+        plan["continuity_review"] = approved_plan_review(path, number, plan, result)
         settings.setdefault("chapter_plans", {})[str(number)] = plan
         if int(settings.get("chapter_number") or 0) == number:
             settings.update({key: plan[key] for key in ("chapter_title", "beats")})
@@ -759,6 +858,7 @@ def register_features(app: FastAPI, workspace_root: str,
             num_beats = int(settings.get("beats_per_chapter") or 10)
         else:
             num_beats = len(current_beats) or int(settings.get("beats_per_chapter") or 10)
+        history = history_fingerprint(path, payload.number)
         previous = _planning_context(path, project_settings, payload.number)
         wiki = wiki_context(path, previous, before_chapter=payload.number)
         model_cfg = llm(payload.model_name)
@@ -772,11 +872,21 @@ def register_features(app: FastAPI, workspace_root: str,
                 update('修订基准：' + str(payload.plan_baseline.get('label', '')), payload.plan_baseline)
             if payload.work_object:
                 audit.write('work_object_selected', **payload.work_object)
-            return revise_chapter_plan(settings, ContinuationLLM(model_cfg), num_beats,
+            model = ContinuationLLM(model_cfg)
+            result = revise_chapter_plan(settings, model, num_beats,
                                        payload.requirements, previous, wiki,
                                        progress=lambda message: update(message), audit=audit,
                                        revision_scope=payload.plan_revision_scope,
                                        project_dir=path)
+            result["continuity_review"] = check_plan_candidate(
+                path, payload.number, {**settings, **result},
+                bool(result.get("beats")), model, history, update)
+            if not result.get("beats") and result["continuity_review"].get("status") == "passed":
+                review = result.get("planning_review") or {}
+                result["planning_review"] = {**review, "status": "passed",
+                                              "source": review.get("source", "synopsis_revision")}
+            audit.write("plan_continuity", review=result["continuity_review"])
+            return result
         return jobs.start(path, "plan_revision", work, pass_job_id=True)
 
     @app.post("/api/projects/{project_id}/book-rules", dependencies=[Depends(_write_required)])
@@ -935,6 +1045,7 @@ def register_features(app: FastAPI, workspace_root: str,
         from core.continuation import ContinuationLLM, generate_chapter
         from core.chapter_revision import save_revision_snapshot
         from core.draft_review import save_review_session
+        from core.story_review import review_generation_continuity
         path = project_path(project_id)
         settings = settings_for_chapter(load_project_settings(path), payload.number)
         if payload.regenerate_from_scratch:
@@ -947,13 +1058,33 @@ def register_features(app: FastAPI, workspace_root: str,
         if payload.requirements.strip():
             settings['chapter_requirements'] = (str(settings.get('chapter_requirements') or '')
                                                 + '\n' + payload.requirements.strip()).strip()
-        if payload.beats_limit:
-            beats = beats[:payload.beats_limit]
-        if not beats and str(settings.get("chapter_brief") or "").strip():
-            beats = [{"num": "", "name": "本章主线",
-                      "desc": str(settings.get("chapter_brief") or "").strip()}]
-        if not beats:
-            raise HTTPException(400, "请先填写本章目标或生成章节规划")
+        brief = str(settings.get("chapter_brief") or "").strip()
+        use_beats = payload.use_beats
+        if use_beats is None:
+            # 连续章节梗概是默认入口。只有明确指定分幕或传入分幕上限时，
+            # 才使用旧的逐幕生成流程。
+            use_beats = bool(payload.beats_limit)
+        if use_beats:
+            if not beats:
+                raise HTTPException(400, "请先填写可选分幕")
+            if payload.beats_limit:
+                beats = beats[:payload.beats_limit]
+        else:
+            if not brief:
+                # 对话中直接启动续写时，当前请求本身可能已经包含完整的
+                # 章节规划；无需强制用户先跳转页面重复填写一次。
+                if payload.requirements.strip():
+                    brief = payload.requirements.strip()
+                    settings["chapter_brief"] = brief
+                elif beats:
+                    brief = "；".join(str(item.get("desc") or item.get("name") or "").strip()
+                                      for item in beats if isinstance(item, dict))
+                    settings["chapter_brief"] = brief
+                else:
+                    raise HTTPException(400, "请先填写整章提纲")
+            beats = []
+            settings["beats"] = []
+            settings["chapter_generation_mode"] = "natural_chapter"
         chapter_file = Path(chapter_path(path, payload.number))
         if chapter_file.exists() and not payload.overwrite:
             raise HTTPException(409, "章节已存在；如需重新生成，请明确允许覆盖")
@@ -961,14 +1092,46 @@ def register_features(app: FastAPI, workspace_root: str,
         embedding = get_embedding_config(cfg()) if settings.get("retrieval_in_continuation") else None
 
         def work(update):
+            model = ContinuationLLM(model_cfg)
+            warnings = []
+
+            def check_continuity(stage, candidate):
+                label = ("分幕" if use_beats else "整章提纲") if stage == "plan" else "正文"
+                sources, issues = review_generation_continuity(
+                    path, payload.number, candidate, model, progress=lambda message: update(message))
+                for issue in issues:
+                    details = {**issue, "stage": stage}
+                    prior_chapters = sorted({cite["chapter"] for cite in issue["citations"]
+                                             if cite["source_id"] != "T01" and cite["chapter"] is not None})
+                    references = "、".join(f"第 {number} 章" for number in prior_chapters)
+                    note = f"{label}连续性检查：{issue['problem']}"
+                    if references:
+                        note += f"（依据：{references}）"
+                    update(note, details)
+                    # 规划阶段允许引入本章首次出场的人物；只要正文阶段
+                    # 能通过最短交代建立关系，就不应因为“旧章没出现过”
+                    # 直接终止整章生成。正文中的高严重度冲突仍然拦截。
+                    if (stage != "plan" and
+                            issue["kind"] == "conflict" and issue.get("severity") == "high"
+                            and issue.get("dimension") != "presence"):
+                        raise ValueError(f"{note}。{issue['suggestion']}")
+                    warnings.append(details)
+                if stage == "plan" and sources:
+                    evidence = [{"chapter": row["chapter"], "text": row["text"]} for row in sources]
+                    return ("\n\n【连续性资料】\n以下是旧章片段。仅沿用已交代的状态。"
+                            "人物身份、就读或居住状态发生变化时，须交代来由。"
+                            "未确认的信息不得写成既有事实。\n"
+                            + json.dumps({"旧章": evidence, "提纲提醒": issues}, ensure_ascii=False))
+
             if chapter_file.exists():
                 save_revision_snapshot(path, payload.number, chapter_file.read_text(encoding="utf-8"))
                 update("旧章节已留存快照")
             result = generate_chapter(
-                path, settings, ContinuationLLM(model_cfg), chapter_number=payload.number,
+                path, settings, model, chapter_number=payload.number,
                 chapter_title=payload.title or settings.get("chapter_title") or "",
                 beats=beats, embedding_cfg=embedding,
-                progress=lambda stage, data: update(stage, data))
+                progress=lambda stage, data: update(stage, data), continuity_check=check_continuity)
+            result["continuity_warnings"] = warnings
             from core.story_blueprint import invalidate_story_blueprint
             invalidate_story_blueprint(path, payload.number)
             save_review_session(path, payload.number, result["chapter_title"], result["beat_drafts"])
@@ -995,7 +1158,8 @@ def register_features(app: FastAPI, workspace_root: str,
                            {"chapter": payload.number, "error": str(exc)})
             else:
                 result["vector_segments"] = None
-            return {key: value for key, value in result.items() if key not in ("text", "beat_drafts")}
+            result["chapter_text"] = result.get("text", "")
+            return {key: value for key, value in result.items() if key not in ("beat_drafts",)}
 
         return jobs.start(path, "generate", work)
 
@@ -1024,6 +1188,14 @@ def register_features(app: FastAPI, workspace_root: str,
         issues = validate_chapter_summary(text)
         return {"number": number, "text": text, "exists": summary_file.exists(),
                 "valid": not issues, "issues": issues}
+
+    @app.get("/api/projects/{project_id}/chapters/{number}/context-summary")
+    def get_context_summary(project_id: str, number: int):
+        from core.continuation import read_book_overview, load_previous_summaries
+        path = project_path(project_id)
+        return {"number": number, "book_overview": read_book_overview(path),
+                "recent_summaries": [{"chapter": n, "text": text}
+                                     for n, text in load_previous_summaries(path, number)[-5:]]}
 
     @app.post("/api/projects/{project_id}/chapters/{number}/summary",
               dependencies=[Depends(_write_required)])

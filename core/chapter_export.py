@@ -2,12 +2,31 @@
 """把章节正文及其已保存插图导出为 Word 文档。"""
 import re
 import xml.etree.ElementTree as ET
+from datetime import datetime
 from pathlib import Path
 
 
 WIDTH, HEIGHT = 1200, 520
 SVG_NS = "http://www.w3.org/2000/svg"
 ET.register_namespace("", SVG_NS)
+
+
+def _add_export_footer(section):
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Pt
+
+    exported_at = datetime.now().astimezone()
+    stamp = exported_at.strftime("%Y-%m-%d %H:%M:%S")
+    offset = exported_at.strftime("%z")
+    footer = section.footer.paragraphs[0]
+    footer.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    footer.add_run("第 ").font.size = Pt(9)
+    field = OxmlElement("w:fldSimple")
+    field.set(qn("w:instr"), "PAGE")
+    footer._p.append(field)
+    footer.add_run(f" 页  ·  导出时间 {stamp}（UTC{offset[:3]}:{offset[3:]}）").font.size = Pt(9)
 
 
 def render_svg_png(svg: str, png_path: str, scale: int = 2) -> None:
@@ -86,17 +105,7 @@ def export_chapter_docx(title: str, body: str, output_path: str,
         picture.alignment = WD_ALIGN_PARAGRAPH.CENTER
         picture.paragraph_format.space_after = Pt(18)
         picture.add_run().add_picture(str(png_path), width=Inches(6.6))
-    footer = section.footer.paragraphs[0]
-    footer.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    footer_run = footer.add_run("第 ")
-    footer_run.font.name = "Microsoft YaHei"
-    footer_run.font.size = Pt(9)
-    field = OxmlElement("w:fldSimple")
-    field.set(qn("w:instr"), "PAGE")
-    footer._p.append(field)
-    footer_run = footer.add_run(" 页")
-    footer_run.font.name = "Microsoft YaHei"
-    footer_run.font.size = Pt(9)
+    _add_export_footer(section)
     for block in re.split(r"\n\s*\n", body):
         lines = [line.strip() for line in block.splitlines() if line.strip()]
         for index, line in enumerate(lines):
@@ -146,13 +155,7 @@ def export_chapters_docx(chapters: list[dict], output_path: str) -> dict:
     normal.paragraph_format.space_after = Pt(6)
     normal.paragraph_format.widow_control = True
     set_chinese_font(doc.styles["Title"], "Microsoft YaHei")
-    footer = section.footer.paragraphs[0]
-    footer.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    footer.add_run("第 ").font.size = Pt(9)
-    field = OxmlElement("w:fldSimple")
-    field.set(qn("w:instr"), "PAGE")
-    footer._p.append(field)
-    footer.add_run(" 页").font.size = Pt(9)
+    _add_export_footer(section)
 
     image_paths = []
     for chapter_index, chapter in enumerate(chapters):
@@ -335,13 +338,7 @@ def export_learning_docx(title: str, edition: dict, output_path: str,
         picture.paragraph_format.space_after = Pt(15)
         picture.add_run().add_picture(str(png_path), width=Inches(6.45))
 
-    footer = section.footer.paragraphs[0]
-    footer.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    footer.add_run("第 ").font.size = Pt(9)
-    field = OxmlElement("w:fldSimple")
-    field.set(qn("w:instr"), "PAGE")
-    footer._p.append(field)
-    footer.add_run(" 页").font.size = Pt(9)
+    _add_export_footer(section)
 
     references = []
     vocabulary = {}
