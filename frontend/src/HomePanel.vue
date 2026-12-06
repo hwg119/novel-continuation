@@ -62,7 +62,7 @@ watch(() => [props.projectId, number.value] as const, async ([project, selected]
     <h1>{{ projectName || '从这里接着写。' }}</h1>
     <p>{{ latest ? `最新收录第 ${latest.number} 章 · ${latest.title || '未命名章节'}` : '还没有章节。导入母本后，故事会从这里继续。' }}</p>
     <button v-if="latest" class="home-hero-link" @click="emit('chapter', latest.number)">打开最新章节 <span aria-hidden="true">↗</span></button>
-    <button v-else class="home-hero-link" @click="emit('navigate', 'projects')">导入小说母本 <span aria-hidden="true">↗</span></button></div>
+    <button v-else class="home-hero-link" @click="emit('navigate', 'projects')">从零开始新书或导入小说 <span aria-hidden="true">↗</span></button></div>
   <div class="home-hero-volume" aria-hidden="true"><span>CHAPTER</span><strong>{{ String(latest?.number || 0).padStart(3, '0') }}</strong>
     <small>{{ chapters.length }} 章已收录</small></div></section>
   <div class="home-metrics" aria-label="工程状态">
@@ -81,7 +81,7 @@ watch(() => [props.projectId, number.value] as const, async ([project, selected]
       <button :disabled="generating || !projectId || !modelName || checking || !canGenerate"
         @click="emit('generate', { number, title, beatsLimit: null, useBeats: !plan?.has_outline })"><span v-if="generating" class="button-spinner" aria-hidden="true"></span>{{ generating ? '续写中…' : '开始续写' }}</button></div></section>
     <section class="panel home-todo"><div class="home-section-head"><div><span class="eyebrow">接下来</span><h2>待办与入口</h2></div><span>{{ todoCount }} 项待处理</span></div>
-      <button v-if="!chapters.length" class="home-todo-item" @click="emit('navigate', 'projects')"><span>导入小说母本</span><small>建立章节目录与正文</small><b aria-hidden="true">↗</b></button>
+      <button v-if="!chapters.length" class="home-todo-item" @click="emit('navigate', 'projects')"><span>开始一本新书</span><small>创建空白工程，直接规划第 1 章</small><b aria-hidden="true">↗</b></button>
       <button v-if="!modelName" class="home-todo-item" @click="emit('navigate', 'config')"><span>配置大模型</span><small>续写与插图需要模型</small><b aria-hidden="true">↗</b></button>
       <button v-if="chapters.length && !canGenerate && !checking" class="home-todo-item" @click="emit('settings', number)"><span>规划第 {{ number }} 章</span><small>填写整章提纲</small><b aria-hidden="true">↗</b></button>
       <button v-if="chapters.length && vectorSegments === 0" class="home-todo-item" @click="emit('navigate', 'projects')"><span>构建向量库</span><small>让续写能检索母本</small><b aria-hidden="true">↗</b></button>
@@ -93,7 +93,7 @@ watch(() => [props.projectId, number.value] as const, async ([project, selected]
       <span class="recent-number">{{ String(chapter.number).padStart(3, '0') }}</span>
       <strong>{{ chapter.title || `第 ${chapter.number} 章` }}</strong>
       <time>{{ chapter.generated_at ? `生成于 ${chapter.generated_at}` : `更新于 ${chapter.modified_at}` }}</time></button>
-    <p v-if="!recent.length">还没有章节。可在“工程与母本”导入已有小说。</p></section>
+    <p v-if="!recent.length">还没有章节。可以创建空白工程从第 1 章开始，也可以导入已有小说。</p></section>
   <section class="panel home-runs"><div class="home-recent-head"><h2>最近运行</h2><button @click="emit('navigate', 'runs')">查看全部记录 ↗</button></div>
     <div v-for="job in recentJobs" :key="job.id" class="home-run-row"><span class="home-run-mark" :class="job.status"></span>
       <strong>{{ jobNames[job.kind] || job.kind }}</strong><span>{{ jobStatus(job.status) }}</span><time>{{ job.created_at || '' }}</time></div>

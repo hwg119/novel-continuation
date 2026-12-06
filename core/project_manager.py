@@ -142,7 +142,16 @@ def get_last_opened(workspace_root: str) -> str:
 
 # ----------------------------- 工程目录 -----------------------------
 
-def create_project(workspace_root: str, name: str, parent: str = None) -> str:
+PROJECT_TEMPLATES = {
+    "blank": {},
+    "realistic": {"background": "现实题材。请先与作者共同确定时代、城市、人物关系和核心矛盾，不要擅自补造具体事实。"},
+    "fantasy": {"background": "奇幻题材。请先与作者确定世界规则、力量边界和人物目标，再让设定服务于人物选择。"},
+    "mystery": {"background": "悬疑推理题材。保留线索的不确定性，让发现、验证和误判通过人物行动逐步展开。"},
+    "campus": {"background": "校园成长题材。以人物关系、日常压力和选择后果推动故事，避免把校园生活写成任务清单。"},
+}
+
+
+def create_project(workspace_root: str, name: str, parent: str = None, template: str = "blank") -> str:
     """创建工程骨架并登记进索引，返回工程绝对路径。"""
     name = (name or "").strip()
     if not name:
@@ -160,6 +169,7 @@ def create_project(workspace_root: str, name: str, parent: str = None) -> str:
 
     settings = dict(DEFAULT_PROJECT_SETTINGS)
     settings["name"] = name
+    settings.update(PROJECT_TEMPLATES.get(template, PROJECT_TEMPLATES["blank"]))
     save_data_to_json(settings, os.path.join(target, SETTINGS_FILENAME))
 
     add_project(workspace_root, target, name=name)

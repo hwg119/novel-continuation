@@ -64,6 +64,7 @@ class ProjectRequest(BaseModel):
     name: str = ""
     parent: str = ""
     path: str = ""
+    template: str = "blank"
 
 
 class RangeRequest(BaseModel):
@@ -429,7 +430,7 @@ def register_features(app: FastAPI, workspace_root: str,
     @app.post("/api/projects", dependencies=[Depends(_write_required)])
     def create_project_route(payload: ProjectRequest):
         try:
-            path = create_project(workspace_root, payload.name, payload.parent or None)
+            path = create_project(workspace_root, payload.name, payload.parent or None, payload.template or "blank")
         except (OSError, ValueError) as exc:
             raise HTTPException(400, str(exc)) from exc
         return {"path": path}

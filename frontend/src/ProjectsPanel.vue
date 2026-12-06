@@ -7,6 +7,7 @@ const props = defineProps<{ projectId: string; projectName: string }>()
 const emit = defineEmits<{ changed: []; task: [id: string] }>()
 const name = ref('')
 const parent = ref('')
+const template = ref('blank')
 const existing = ref('')
 const files = ref<File[]>([])
 const pattern = ref('')
@@ -34,7 +35,7 @@ async function action(run: () => Promise<void>) {
   finally { busy.value = false }
 }
 async function create() { await action(async () => {
-  await api('/api/projects', writeOptions('POST', { name: name.value, parent: parent.value }))
+  await api('/api/projects', writeOptions('POST', { name: name.value, parent: parent.value, template: template.value }))
   feedback.value = '工程已创建。'; dialog.value = null; emit('changed')
 }) }
 async function importProject() { await action(async () => {
@@ -112,8 +113,8 @@ onMounted(refreshVectorSection)
 <template>
   <div class="feature-page"><div class="feature-head"><span class="eyebrow">工程与母本</span><h1>让故事有自己的书架。</h1><p>工程仍保存在原来的目录；Web 版直接使用同一份章节与向量库。</p></div>
     <p v-if="error" class="notice error" role="alert">{{ error }}</p><p v-if="feedback" class="notice success">{{ feedback }}</p>
-    <section class="panel project-actions"><h2>工程管理</h2><p>新建工程，或将已有工程登记到当前工作台。导入不会复制或修改原文件。</p>
-      <button @click="dialog = 'create'">新建工程</button><button class="subtle" @click="dialog = 'import'">导入已有工程</button>
+    <section class="panel project-actions"><h2>开始创作</h2><p>可以创建空白工程从第 1 章开始，也可以登记已有工程并导入母本。</p>
+      <button @click="dialog = 'create'">从零开始新书</button><button class="subtle" @click="dialog = 'import'">导入已有小说</button>
       <button class="danger subtle" :disabled="busy || !projectId" @click="remove">移除“{{ projectName }}”的登记</button></section>
     <section class="panel"><h2>导入母本</h2><p>可多选文本文件，按所选顺序切章。已有章节会要求确认，并在覆盖前备份。</p>
       <label>母本文件<input type="file" accept=".txt,text/plain" multiple @change="files = Array.from(($event.target as HTMLInputElement).files || [])"></label>
@@ -129,6 +130,8 @@ onMounted(refreshVectorSection)
       <section class="panel project-dialog" role="dialog" aria-modal="true" :aria-label="dialog === 'create' ? '新建工程' : '导入已有工程'">
         <div class="dialog-head"><h2>{{ dialog === 'create' ? '新建工程' : '导入已有工程' }}</h2><button class="text-button" aria-label="关闭" @click="dialog = null">关闭</button></div>
         <template v-if="dialog === 'create'"><label>工程名<input v-model="name" autofocus placeholder="小说名称"></label>
+          <label>创作模板<select v-model="template"><option value="blank">空白模板</option><option value="realistic">现实题材</option><option value="fantasy">奇幻冒险</option><option value="mystery">悬疑推理</option><option value="campus">校园成长</option></select></label>
+          <p class="muted-note">模板只预填创作方向，创建后仍可在全书规则中修改。</p>
           <label>父目录<input v-model="parent" placeholder="留空使用当前工作目录"></label>
           <button class="subtle" @click="pick('directory', 'parent')">选择文件夹</button>
           <div class="dialog-actions"><button :disabled="busy || !name.trim()" @click="create">创建工程</button></div></template>
