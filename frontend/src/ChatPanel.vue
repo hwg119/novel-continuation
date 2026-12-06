@@ -69,14 +69,14 @@ function failureOutput(data: Record<string, any>) {
     : tool === 'consistency' ? '本次尚未形成完整、可采用的审校结论。'
     : tool === 'illustration' ? '本次尚未生成可用的新插图。'
     : tool === 'generate' ? '本次尚未生成并保存完整正文。'
-    : '本次尚未形成可保存的分幕候选稿。'
+    : '本次尚未形成可保存的章节规划候选稿。'
   const impact = tool === 'generate'
     ? '当前已有正文没有被本次失败任务覆盖。'
     : tool === 'blueprint' ? '当前正式蓝图和此前候选蓝图均未被覆盖。'
     : tool === 'revise' ? '当前已保存正文没有改变。'
     : tool === 'illustration' ? '原插图仍然保留。'
     : tool === 'consistency' ? '正文没有因本次审校而改变。'
-    : '当前已保存的回目与分幕没有改变。'
+    : '当前已保存的章节规划没有改变。'
   const reason = String(data.text || '后台任务未能完成').replace(/^任务失败[：:]?\s*/, '')
   const next = tool === 'blueprint' && /connection error|timeout|timed out/i.test(reason)
     ? '这是模型接口连接中断。可直接重新执行；系统会压缩历史资料，并在首次断连后自动用更小输出预算重试。'
@@ -352,7 +352,7 @@ async function savePlan(event: Event) {
   saving.value = event.data.action_id
   try {
     await api(`/api/projects/${props.projectId}/chat/${selected.value}/actions/${event.data.action_id}/save-plan`, writeOptions('POST'))
-    toast.success('分幕已保存')
+    toast.success('章节规划已保存')
   } finally { saving.value = '' }
 }
 function link(data: Record<string, any>) { return routePath(data.view as View, props.projectId, data.chapter) }

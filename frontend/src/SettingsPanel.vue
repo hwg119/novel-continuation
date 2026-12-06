@@ -251,16 +251,16 @@ async function start(kind: 'outline' | 'plan' | 'plan-revise' | 'book-rules') {
       if (kind === 'plan') {
         if (continuityReview.value?.status !== 'passed' ||
             ['needs_review', 'incomplete'].includes(planningReview.value?.status)) {
-          toastMessage.value = '分幕候选已填入，请核对提醒；原规划保留'
+          toastMessage.value = '章节规划候选已填入，请核对提醒；原规划保留'
           return
         }
         if (!await save(false, started.id)) return
-        toastMessage.value = 'AI 回目与分幕已生成并保存，可直接生成插图或开始续写'
+          toastMessage.value = 'AI 回目与连续章节梗概已生成并保存，可直接生成插图或开始续写'
       } else {
         toastMessage.value = kind === 'plan-revise'
           ? planningReview.value?.status === 'passed'
-            ? '分幕修订要求验收通过；候选已填入，请保存设定后生效'
-            : '分幕候选已填入，但要求尚未通过验收；请查看提醒，原规划未被保存覆盖'
+            ? '章节规划修订要求验收通过；候选已填入，请保存设定后生效'
+            : '章节规划候选已填入，但要求尚未通过验收；请查看提醒，原规划未被保存覆盖'
           : 'AI 建议已填入；检查后请保存设定'
       }
     }
